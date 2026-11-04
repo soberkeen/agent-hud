@@ -29,15 +29,14 @@ $resDfy  = '-res:{0},Icon.Dafeiyu.png' -f $iconDfy
 $resZc   = '-res:{0},Icon.Zcode.png'   -f $iconZc
 $resFish = '-res:{0},Voice.Fish.mp3' -f (Join-Path $PSScriptRoot 'voice\Fish.mp3')
 $resFox  = '-res:{0},Voice.Fox.mp3'  -f (Join-Path $PSScriptRoot 'voice\Fox.mp3')
-# 动画精灵图不再内嵌主程序（外置 assets 文件夹）；安装器以 Asset. 前缀内嵌并在安装时释放
+# 安装器以 Asset. 前缀内嵌运行时素材并在安装时释放（v2.9.19 起只收 assets\ 一份：GIF 为准，
+# PNG 精灵图是 GIF 缺失时的兜底、仓库/安装器都不再携带——运行时 GIF 恒存在，兜底不可达）
 $resAssets = @()
-Get-ChildItem $PSScriptRoot -Filter 'anim-*.png' | ForEach-Object {
-    $resAssets += ('-res:{0},Asset.{1}' -f $_.FullName, $_.Name)
-}
 Get-ChildItem $PSScriptRoot -Filter 'icon-*.png' | ForEach-Object {
     $resAssets += ('-res:{0},Asset.{1}' -f $_.FullName, $_.Name)
 }
-Get-ChildItem $PSScriptRoot -Filter 'anim-*.gif' | ForEach-Object {
+$assetsDir = Join-Path $PSScriptRoot 'assets'
+Get-ChildItem $assetsDir -Filter 'anim-*.gif' | ForEach-Object {
     $resAssets += ('-res:{0},Asset.{1}' -f $_.FullName, $_.Name)
 }
 & $csc -nologo -target:winexe -out:$appExe -win32icon:$icon -win32manifest:$manifest `
