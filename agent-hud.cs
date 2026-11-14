@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.19.0")]
-[assembly: AssemblyFileVersion("2.9.19.0")]
+[assembly: AssemblyVersion("2.9.20.0")]
+[assembly: AssemblyFileVersion("2.9.20.0")]
 
 namespace AgentHud
 {
@@ -969,7 +969,7 @@ namespace AgentHud
             return p;
         }
 
-        // frac<0 → 错误态灰圈 "?"
+        // frac<0 → 中性灰圈 "–"（v2.9.20：失败/无数据不再显示「?」报错脸，改用中性占位）
         public static void SetRing(RingParts p, double frac, Color color)
         {
             SolidColorBrush b = new SolidColorBrush(frac < 0 ? Ui.Col(0x99, 0x99, 0x99) : color);
@@ -978,7 +978,7 @@ namespace AgentHud
             p.Arc.Stroke = b;
             p.ArcUnder.Stroke = edge;
             p.Num.Foreground = frac >= 0 ? b : Ui.Brush(0xFF, 0x99, 0x99, 0x99);
-            p.Num.Text = frac < 0 ? "?" : ((int)Math.Round(frac * 100)).ToString();
+            p.Num.Text = frac < 0 ? "–" : ((int)Math.Round(frac * 100)).ToString();
             p.NumMain.Text = p.Num.Text;
             p.NumMain.Foreground = frac >= 0 ? b : Ui.Brush(0xFF, 0x99, 0x99, 0x99);
             p.Bg.Stroke = Ui.Brush(0x33, 0xFF, 0xFF, 0xFF);
@@ -4178,7 +4178,9 @@ namespace AgentHud
                 Dispatcher.BeginInvoke((Action)delegate
                 {
                     if (seq != _fetchSeq) return;   // 乱序回填防护：旧结果不覆盖新结果
-                    _ds = ds; _zc = zc;
+                    // v2.9.20：失败保留上一次的好数据（额度数字短暂过期远好过闪「?」）；从未成功过才走错误态「–」
+                    if (ds.Ok) _ds = ds;
+                    if (zc.Ok) _zc = zc;
                     ApplyData();
                 });
             });
