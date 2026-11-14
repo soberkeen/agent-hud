@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.18.0")]
-[assembly: AssemblyFileVersion("2.9.18.0")]
+[assembly: AssemblyVersion("2.9.19.0")]
+[assembly: AssemblyFileVersion("2.9.19.0")]
 
 namespace AgentHud
 {
@@ -242,13 +242,78 @@ namespace AgentHud
 
         public static string Decrypt(string enc)
         {
+            return Decrypt(enc, null);
+        }
+
+        public static string Decrypt(string enc, string credPath)
+        {
+            if (enc.StartsWith("enc:v2:")) return DecryptV2(enc, credPath);
             if (!enc.StartsWith("enc:v1:")) return enc;
             string[] parts = enc.Substring(7).Split('.');
             if (parts.Length != 3) throw new Exception("密文格式非法");
             byte[] iv = FromB64Url(parts[0]), tag = FromB64Url(parts[1]), ct = FromB64Url(parts[2]);
             if (iv.Length != 12 || tag.Length != 16) throw new Exception("IV/AuthTag 长度非法");
             byte[] key = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(Secret()));
+            return GcmDecrypt(key, iv, tag, ct);
+        }
 
+        // v2:os:<keyid>:<iv.tag.ct>（ZCode 桌面端 2026-11 起的托管加密）：AES-256-GCM 密文格式与 v1 相同，
+        // 密钥改存 Windows 凭据管理器——条目名 = hex(sha256(凭据文件绝对路径)) + ".ZCode Credential Encryption"，
+        // blob = UTF-16LE 的 base64url(32B 密钥)；keyid = sha256(密钥)[0..12] hex，仅作标识不参与解密。
+        private static string DecryptV2(string enc, string credPath)
+        {
+            string rest = enc.Substring(7);   // "os:<keyid>:<iv.tag.ct>"
+            int c1 = rest.IndexOf(':');
+            int c2 = c1 < 0 ? -1 : rest.IndexOf(':', c1 + 1);
+            if (c1 != 2 || c2 < 0) throw new Exception("v2 密文格式非法（仅支持 os 托管）");
+            string[] parts = rest.Substring(c2 + 1).Split('.');
+            if (parts.Length != 3) throw new Exception("v2 密文格式非法");
+            byte[] iv = FromB64Url(parts[0]), tag = FromB64Url(parts[1]), ct = FromB64Url(parts[2]);
+            if (iv.Length != 12 || tag.Length != 16) throw new Exception("IV/AuthTag 长度非法");
+            return GcmDecrypt(ManagedKey(credPath), iv, tag, ct);
+        }
+
+        // 读凭据管理器里的托管密钥（ZCode keyring：service="ZCode Credential Encryption"）
+        private static byte[] ManagedKey(string credPath)
+        {
+            string rel = string.IsNullOrEmpty(credPath)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".zcode", "v2", "credentials.json")
+                : credPath;
+            string full = Path.GetFullPath(rel);
+            byte[] hb = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(full));
+            StringBuilder sb = new StringBuilder(hb.Length * 2);
+            foreach (byte b in hb) sb.Append(b.ToString("x2"));
+            string target = sb.ToString() + ".ZCode Credential Encryption";
+            IntPtr p;
+            if (!CredReadW(target, 1, 0, out p)) throw new Exception("托管密钥不在凭据管理器（先在 ZCode 桌面端登录一次）");
+            try
+            {
+                MANAGED_CRED c = (MANAGED_CRED)Marshal.PtrToStructure(p, typeof(MANAGED_CRED));
+                byte[] blob = new byte[c.CredentialBlobSize];
+                Marshal.Copy(c.CredentialBlob, blob, 0, blob.Length);
+                byte[] key = FromB64Url(Encoding.Unicode.GetString(blob));
+                if (key.Length != 32) throw new Exception("托管密钥长度非法");
+                return key;
+            }
+            finally { CredFree(p); }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct MANAGED_CRED
+        {
+            public int Flags; public int Type; public string TargetName; public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist;
+            public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName;
+        }
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredReadW(string target, int type, int flags, out IntPtr credPtr);
+        [DllImport("advapi32.dll")]
+        private static extern void CredFree(IntPtr cred2);
+
+        // AES-256-GCM（BCrypt）：v1/v2 共用解密主体
+        private static string GcmDecrypt(byte[] key, byte[] iv, byte[] tag, byte[] ct)
+        {
             IntPtr hAlg, hKey;
             if (BCryptOpenAlgorithmProvider(out hAlg, "AES", null, 0) != 0) throw new Exception("BCryptOpen 失败");
             try
