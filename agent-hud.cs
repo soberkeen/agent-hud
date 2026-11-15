@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.20.0")]
-[assembly: AssemblyFileVersion("2.9.20.0")]
+[assembly: AssemblyVersion("2.9.21.0")]
+[assembly: AssemblyFileVersion("2.9.21.0")]
 
 namespace AgentHud
 {
@@ -2765,6 +2765,8 @@ namespace AgentHud
         private Border _sepTop, _sepMid;
         private FramePlayer _dfPlayer, _zcPlayer;
         private System.Diagnostics.Stopwatch _animClock;
+        // v2.9.21 渲染看门狗计数器
+        private int _wdTicks, _wdRender, _wdLastTicks, _wdLastRender, _wdFreeze;
         private readonly HashSet<string> _seenToastTexts = new HashSet<string>();
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -3209,9 +3211,41 @@ namespace AgentHud
                 int t = (int)(_animClock.Elapsed.TotalMilliseconds);
                 if (!_dfFrozen) _dfPlayer.Advance(t);   // Advance 内部按各自动画的循环时长取帧
                 if (!_zcFrozen) _zcPlayer.Advance(t);
-
+                _wdTicks++;
             };
             animClock.Start();
+            // v2.9.21 渲染看门狗自愈：UI 线程活着（animClock 在走）而渲染帧回调停跳 → 渲染线程被驱动挂死
+            // （实战：nvlddmkm FECS 异常把渲染上下文拖死，画面定格、拖动"看不见动"，进程却健康）。
+            // 连续 2 个检测窗（10s）无渲染帧 → 写 crash.log 并自重启（先拉新进程再优雅退出，互斥锁由 Closed 释放）。
+            _wdLastRender = -1;
+            CompositionTarget.Rendering += delegate { _wdRender++; };
+            DispatcherTimer wd = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            wd.Tick += delegate
+            {
+                try
+                {
+                    bool visible = Visibility == Visibility.Visible && !_fsHidden && !_userHidden;
+                    bool ticksAlive = _wdTicks != _wdLastTicks;
+                    _wdLastTicks = _wdTicks;
+                    if (!visible || !ticksAlive) { _wdFreeze = 0; _wdLastRender = _wdRender; return; }
+                    if (_wdRender == _wdLastRender) _wdFreeze++; else _wdFreeze = 0;
+                    _wdLastRender = _wdRender;
+                    if (_wdFreeze >= 2)
+                    {
+                        _wdFreeze = 0;
+                        try
+                        {
+                            string log = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "crash.log");
+                            File.AppendAllText(log, DateTime.Now + " RENDER-WATCHDOG\r\n渲染帧回调停跳而 UI 线程存活（疑 GPU 驱动挂死渲染线程）→ 自重启\r\n");
+                        }
+                        catch { }
+                        System.Diagnostics.Process.Start(Assembly.GetExecutingAssembly().Location);
+                        Application.Current.Shutdown();   // 走窗口关闭路径 → Closed 释放互斥锁，新实例 3 秒等锁内接班
+                    }
+                }
+                catch { }
+            };
+            wd.Start();
             _pollTimer.Start();
             UpdateDock(false);   // 上次关闭时若贴边，启动即恢复半隐藏
             // RefreshData 已在 Start() 调过（审查发现的双拉取）
