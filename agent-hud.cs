@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.22.0")]
-[assembly: AssemblyFileVersion("2.9.22.0")]
+[assembly: AssemblyVersion("2.9.23.0")]
+[assembly: AssemblyFileVersion("2.9.23.0")]
 
 namespace AgentHud
 {
@@ -2766,7 +2766,9 @@ namespace AgentHud
         private FramePlayer _dfPlayer, _zcPlayer;
         private System.Diagnostics.Stopwatch _animClock;
         // v2.9.21 渲染看门狗计数器
-        private int _wdTicks, _wdRender, _wdLastTicks, _wdLastRender, _wdFreeze;
+        private int _wdRender, _wdLastRender, _wdFreeze;
+        private int _wdLastTickMs;   // v2.9.22 仪表：UI 心跳实际间隔
+        private int _wdLastRenderMs; // v2.9.22 仪表：最近渲染帧时刻
         private readonly HashSet<string> _seenToastTexts = new HashSet<string>();
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -3207,29 +3209,31 @@ namespace AgentHud
             // 帧动画：15ms 轮询秒表，帧序号按绝对时间换算（30fps 素材恰好每 33.3ms 一帧）
             // 注意不能用 CompositionTarget.Rendering——窗口静止时 WPF 不渲染，事件不触发，动画会冻结
             _animClock = System.Diagnostics.Stopwatch.StartNew();
-            DispatcherTimer animClock = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
-            animClock.Tick += delegate
+            // v2.9.23：动画驱动从 15ms DispatcherTimer（Background 优先级）改为 CompositionTarget.Rendering
+            // 帧回调——240Hz 高刷下 Render 优先级队列满载时会饿死 Background 定时器（实测 UI 心跳停 140-361ms，
+            // 帧在此时被跳掉=卡顿）；挂渲染帧则与管线同生共死，帧率上限还从 66fps 提到刷新率
+            CompositionTarget.Rendering += delegate
             {
+                _wdRender++;
+                _wdLastRenderMs = Environment.TickCount;
                 int t = (int)(_animClock.Elapsed.TotalMilliseconds);
+                int gap = t - _wdLastTickMs;
+                if (gap > 120) Dbg("animgap=" + gap + "ms");
+                _wdLastTickMs = t;
                 if (!_dfFrozen) _dfPlayer.Advance(t);   // Advance 内部按各自动画的循环时长取帧
                 if (!_zcFrozen) _zcPlayer.Advance(t);
-                _wdTicks++;
             };
-            animClock.Start();
             // v2.9.21 渲染看门狗自愈：UI 线程活着（animClock 在走）而渲染帧回调停跳 → 渲染线程被驱动挂死
             // （实战：nvlddmkm FECS 异常把渲染上下文拖死，画面定格、拖动"看不见动"，进程却健康）。
             // 连续 2 个检测窗（10s）无渲染帧 → 写 crash.log 并自重启（先拉新进程再优雅退出，互斥锁由 Closed 释放）。
             _wdLastRender = -1;
-            CompositionTarget.Rendering += delegate { _wdRender++; };
             DispatcherTimer wd = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             wd.Tick += delegate
             {
                 try
                 {
                     bool visible = Visibility == Visibility.Visible && !_fsHidden && !_userHidden;
-                    bool ticksAlive = _wdTicks != _wdLastTicks;
-                    _wdLastTicks = _wdTicks;
-                    if (!visible || !ticksAlive) { _wdFreeze = 0; _wdLastRender = _wdRender; return; }
+                    if (!visible) { _wdFreeze = 0; _wdLastRender = _wdRender; return; }
                     if (_wdRender == _wdLastRender) _wdFreeze++; else _wdFreeze = 0;
                     _wdLastRender = _wdRender;
                     if (_wdFreeze >= 2)
