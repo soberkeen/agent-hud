@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.21.0")]
-[assembly: AssemblyFileVersion("2.9.21.0")]
+[assembly: AssemblyVersion("2.9.22.0")]
+[assembly: AssemblyFileVersion("2.9.22.0")]
 
 namespace AgentHud
 {
@@ -2810,7 +2810,9 @@ namespace AgentHud
         private bool _openDs, _openZc;       // 抽屉当前展开状态（固定或悬停都算展开）
         private bool _pendDs, _pendZc;   // 单击延迟固定：等待双击消歧（每角色独立，互不取消）
         private DispatcherTimer _pinTimerDs, _pinTimerZc;
-        private bool _fsHidden;          // 前台全屏程序运行中，已自动让位
+        private bool _fsHidden;
+        private int _fsStreak;         // v2.9.22 全屏判定防抖计数
+        private bool _fsLastDetect;          // 前台全屏程序运行中，已自动让位
         private bool _fsUsedHide;        // 本次让位方式：true=整体隐藏 / false=缩边
         private bool _userHidden;        // 用户经托盘主动隐藏（全屏恢复时不打扰）
         private DispatcherTimer _fsTimer;
@@ -3259,7 +3261,9 @@ namespace AgentHud
         {
             if (!SettingsData.Flag(_cfg, "watch_toasts")) return;
             _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
-            _toastTimer.Tick += delegate { PollToasts(); };
+            // v2.9.22：UIA 枚举挪到线程池——CoreWindow 常驻可见时 UIA FindAll 每次 30-200ms，
+            // 在 UI 线程上跑就是 GIF 每 600ms 卡一下的元凶；只有新文本的 RouteToast 回 UI 线程
+            _toastTimer.Tick += delegate { ThreadPool.QueueUserWorkItem(delegate { PollToasts(); }); };
             _toastTimer.Start();
         }
 
@@ -3284,7 +3288,7 @@ namespace AgentHud
                     if (_seenToastTexts.Contains(text)) return true;
                     _seenToastTexts.Add(text);
                     if (_seenToastTexts.Count > 256) _seenToastTexts.Clear();
-                    RouteToast(text);
+                    Dispatcher.BeginInvoke((Action)delegate { RouteToast(text); }, DispatcherPriority.Background);
                     return true;
                 }, IntPtr.Zero);
             }
@@ -3864,6 +3868,16 @@ namespace AgentHud
                 }
             }
             catch { }
+
+            // v2.9.22 防抖：判定闪烁（无边框游戏/覆盖层/前台瞬切）会让 HUD 整体隐现；
+            // 需连续 2 拍（2 秒）一致才应用切换
+            if (fs != _fsHidden)
+            {
+                _fsStreak = fs == _fsLastDetect ? _fsStreak + 1 : 1;
+                _fsLastDetect = fs;
+                if (_fsStreak < 2) return;
+            }
+            else { _fsStreak = 0; _fsLastDetect = fs; }
 
             if (fs && !_fsHidden)
             {
