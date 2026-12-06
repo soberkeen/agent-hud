@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.24.0")]
-[assembly: AssemblyFileVersion("2.9.24.0")]
+[assembly: AssemblyVersion("2.9.25.0")]
+[assembly: AssemblyFileVersion("2.9.25.0")]
 
 namespace AgentHud
 {
@@ -2843,6 +2843,11 @@ namespace AgentHud
         private System.Diagnostics.Stopwatch _animClock;
         // v2.9.21 渲染看门狗计数器
         private int _wdRender, _wdLastRender, _wdFreeze;
+        // v2.9.25 exe 替换看门狗：部署覆盖运行中的 exe 后自动重启拾取新版本
+        private string _exePath;
+        private DateTime _exeMtime; private long _exeLen;
+        private DateTime _startAt = DateTime.Now;
+        private bool _exeChanging; private DateTime _exeNewMtime; private long _exeNewLen;
         private int _wdLastTickMs;   // v2.9.22 仪表：UI 心跳实际间隔
         private int _wdLastRenderMs; // v2.9.22 仪表：最近渲染帧时刻
         private readonly HashSet<string> _seenToastTexts = new HashSet<string>();
@@ -3303,11 +3308,39 @@ namespace AgentHud
             // （实战：nvlddmkm FECS 异常把渲染上下文拖死，画面定格、拖动"看不见动"，进程却健康）。
             // 连续 2 个检测窗（10s）无渲染帧 → 写 crash.log 并自重启（先拉新进程再优雅退出，互斥锁由 Closed 释放）。
             _wdLastRender = -1;
+            _exePath = Assembly.GetExecutingAssembly().Location;
+            try { FileInfo xf0 = new FileInfo(_exePath); if (xf0.Exists) { _exeMtime = xf0.LastWriteTimeUtc; _exeLen = xf0.Length; } } catch { }
             DispatcherTimer wd = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             wd.Tick += delegate
             {
                 try
                 {
+                    // exe 替换检测：文件变化后连续两拍稳定（写完而非写一半）→ 重启拾取
+                    if (_exePath != null && (DateTime.Now - _startAt).TotalSeconds > 60)
+                    {
+                        FileInfo xfi = new FileInfo(_exePath);
+                        if (xfi.Exists)
+                        {
+                            bool xChanged = xfi.LastWriteTimeUtc != _exeMtime || xfi.Length != _exeLen;
+                            if (xChanged)
+                            {
+                                if (_exeChanging && xfi.LastWriteTimeUtc == _exeNewMtime && xfi.Length == _exeNewLen)
+                                {
+                                    try
+                                    {
+                                        string xlog = Path.Combine(Path.GetDirectoryName(_exePath), "crash.log");
+                                        File.AppendAllText(xlog, DateTime.Now + " EXE-UPDATE-WATCHDOG\r\nexe 被替换且已写稳 → 自重启拾取新版本\r\n");
+                                    }
+                                    catch { }
+                                    System.Diagnostics.Process.Start(_exePath);
+                                    Application.Current.Shutdown();
+                                    return;
+                                }
+                                _exeChanging = true; _exeNewMtime = xfi.LastWriteTimeUtc; _exeNewLen = xfi.Length;
+                            }
+                            else { _exeChanging = false; _exeMtime = xfi.LastWriteTimeUtc; _exeLen = xfi.Length; }
+                        }
+                    }
                     bool visible = Visibility == Visibility.Visible && !_fsHidden && !_userHidden;
                     if (!visible) { _wdFreeze = 0; _wdLastRender = _wdRender; return; }
                     if (_wdRender == _wdLastRender) _wdFreeze++; else _wdFreeze = 0;
