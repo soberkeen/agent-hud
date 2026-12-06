@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.23.0")]
-[assembly: AssemblyFileVersion("2.9.23.0")]
+[assembly: AssemblyVersion("2.9.24.0")]
+[assembly: AssemblyFileVersion("2.9.24.0")]
 
 namespace AgentHud
 {
@@ -404,6 +404,43 @@ namespace AgentHud
     public static class SecretStore
     {
         private const string Target = "AgentHUD/DeepSeekKey";
+        private const string BigModelTarget = "AgentHUD/BigModelKey";
+
+        public static string GetBigModel()
+        {
+            IntPtr p;
+            if (!CredReadW(BigModelTarget, CRED_TYPE_GENERIC, 0, out p)) return "";
+            try
+            {
+                CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+                byte[] blob = new byte[c.CredentialBlobSize];
+                Marshal.Copy(c.CredentialBlob, blob, 0, blob.Length);
+                return Encoding.Unicode.GetString(blob);
+            }
+            finally { CredFree(p); }
+        }
+
+        public static void SetBigModel(string key)
+        {
+            byte[] blob = string.IsNullOrEmpty(key) ? new byte[0] : Encoding.Unicode.GetBytes(key);
+            IntPtr pBlob = Marshal.AllocHGlobal(Math.Max(1, blob.Length));
+            try
+            {
+                Marshal.Copy(blob.Length == 0 ? new byte[1] : blob, 0, pBlob, blob.Length);
+                CREDENTIAL c = new CREDENTIAL();
+                c.Flags = 0; c.Type = CRED_TYPE_GENERIC;
+                c.TargetName = BigModelTarget;
+                c.Comment = "Agent HUD BigModel API key";
+                c.CredentialBlobSize = blob.Length;
+                c.CredentialBlob = pBlob;
+                c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+                c.AttributeCount = 0; c.Attributes = IntPtr.Zero;
+                c.TargetAlias = null;
+                c.UserName = Environment.UserName;
+                if (!CredWriteW(ref c, 0)) throw new Exception("CredWrite 失败");
+            }
+            finally { Marshal.FreeHGlobal(pBlob); }
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct CREDENTIAL
@@ -481,6 +518,7 @@ namespace AgentHud
         {
             Dictionary<string, string> d = new Dictionary<string, string>();
             d["deepseek_key"] = "";
+            d["bigmodel_key"] = "";
             d["deepseek_base"] = "https://api.deepseek.com";
             d["zcode_base"] = "";                    // 空=自动（按凭证 family 选 bigmodel/z.ai）
             d["zcode_credentials"] = "";             // 空=默认 ~/.zcode/v2/credentials.json
@@ -564,6 +602,8 @@ namespace AgentHud
                 d["deepseek_key"] = key;
             }
             catch { }
+            // BigModel API Key（GLM 额度官方查询用）从凭据管理器读取
+            try { d["bigmodel_key"] = SecretStore.GetBigModel(); } catch { }
             // 皮肤迁移：旧值统一映射到 黑色毛玻璃
             if (d["skin"] != "blur-dark" && d["skin"] != "blur-light" && d["skin"] != "dock") d["skin"] = "blur-dark";
             return d;
@@ -830,7 +870,20 @@ namespace AgentHud
             try
             {
                 string family;
-                string token = LoadAccessToken(null, out family);
+                string token;
+                // v2.9.24：官方 BigModel API Key 优先（bigmodel.cn 控制台创建，稳定不随 ZCode 桌面端更新失效）；
+                // 未配置时回退 ZCode 本机凭据（跟随 ZCode 更新可能失效）
+                string manualKey = "";
+                try { manualKey = (cfg["bigmodel_key"] ?? "").Trim(); } catch { }
+                if (manualKey.Length > 0)
+                {
+                    token = manualKey;
+                    family = (cfg["zcode_base"] ?? "").Contains("z.ai") ? "zai" : "bigmodel";
+                }
+                else
+                {
+                    token = LoadAccessToken(null, out family);
+                }
                 string baseUrl = cfg["zcode_base"];
                 if (string.IsNullOrEmpty(baseUrl))
                     baseUrl = family == "zai" ? "https://api.z.ai" : "https://open.bigmodel.cn";
@@ -1562,8 +1615,9 @@ namespace AgentHud
         private CheckBox _chkAutostart, _chkTray, _chkHover, _chkShowKey, _chkShowDs, _chkShowZc, _chkWatchToasts, _chkVoice;
         private Slider _sldVoice;
         private ComboBox _cmbRefresh, _cmbLow, _cmbMid, _cmbMoodSrc, _cmbFs, _cmbSkin, _cmbBlurTint, _cmbBubbleDir, _cmbDsWarn, _cmbDsDaze, _cmbDock, _cmbOrient;
-        private PasswordBox _pwdKey;
-        private TextBox _txtKey, _txtDsBase, _txtZcBase, _txtLaunchZc, _txtLaunchDs;
+        private PasswordBox _pwdKey, _pwdBm;
+        private TextBox _txtKey, _txtBm, _txtDsBase, _txtZcBase, _txtLaunchZc, _txtLaunchDs;
+        private CheckBox _chkShowBm;
         private TextBlock _testResult;
         private bool _saved;
         private readonly List<Border> _tabBtns = new List<Border>();
@@ -1701,7 +1755,25 @@ namespace AgentHud
             AddRow(cDs, "连接测试", btnDs, null);
             _txtDsBase = AddText(cDs, "接口地址", _cfg["deepseek_base"], "默认 https://api.deepseek.com");
 
-            StackPanel cZc = AddCard(p1, "ZCode");
+            StackPanel cZc = AddCard(p1, "GLM 额度（智谱开放平台）");
+            _pwdBm = new PasswordBox { FontSize = 12.5, Background = FieldBrush(), Foreground = Brushes.White, BorderBrush = Ui.Brush(0x44, 0xFF, 0xFF, 0xFF), Padding = new Thickness(6, 5, 6, 5) };
+            _pwdBm.Password = _cfg["bigmodel_key"];
+            _txtBm = new TextBox { FontSize = 12.5, Visibility = Visibility.Collapsed, Background = FieldBrush(), Foreground = Brushes.White, BorderBrush = Ui.Brush(0x44, 0xFF, 0xFF, 0xFF), Padding = new Thickness(6, 5, 6, 5) };
+            _txtBm.Text = _cfg["bigmodel_key"];
+            Grid bmHost = new Grid();
+            bmHost.Children.Add(_pwdBm);
+            bmHost.Children.Add(_txtBm);
+            _chkShowBm = new CheckBox { Content = "显示", FontSize = 12, Foreground = Ui.Brush(0xCC, 0xFF, 0xFF, 0xFF), Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            _chkShowBm.Click += delegate
+            {
+                if (_chkShowBm.IsChecked == true) { _txtBm.Text = _pwdBm.Password; _txtBm.Visibility = Visibility.Visible; _pwdBm.Visibility = Visibility.Collapsed; }
+                else { _pwdBm.Password = _txtBm.Text; _pwdBm.Visibility = Visibility.Visible; _txtBm.Visibility = Visibility.Collapsed; }
+            };
+            DockPanel bmDock = new DockPanel { LastChildFill = true };
+            DockPanel.SetDock(_chkShowBm, Dock.Right);
+            bmDock.Children.Add(_chkShowBm);
+            bmDock.Children.Add(bmHost);
+            AddRow(cZc, "API Key", bmDock, "bigmodel.cn 控制台创建；官方查询路径，稳定不随 ZCode 桌面端更新失效");
             _txtZcBase = new TextBox
             {
                 FontSize = 12.5, Background = FieldBrush(), Foreground = Brushes.White,
@@ -1710,15 +1782,16 @@ namespace AgentHud
             };
             Button btnZc = DarkButton("测试连接", delegate
             {
-                _testResult.Text = "ZCode: 查询中…";
+                _testResult.Text = "GLM: 查询中…";
                 Dictionary<string, string> c = SettingsData.Load();
                 c["zcode_base"] = _txtZcBase.Text.Trim();
+                c["bigmodel_key"] = _chkShowBm.IsChecked == true ? _txtBm.Text : _pwdBm.Password;
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     ZcInfo r = DataFeed.FetchZcode(c);
                     Dispatcher.BeginInvoke((Action)delegate
                     {
-                        _testResult.Text = "ZCode: " + (r.Ok
+                        _testResult.Text = "GLM: " + (r.Ok
                             ? "✓ " + r.Level + " · 5h " + (r.Five.RemainFrac * 100).ToString("0") + "% · 周 " + (r.Week.RemainFrac * 100).ToString("0") + "%"
                             : "✗ " + r.Error);
                     });
@@ -1729,7 +1802,7 @@ namespace AgentHud
             DockPanel.SetDock(btnZc, Dock.Right);
             zcDock.Children.Add(btnZc);
             zcDock.Children.Add(_txtZcBase);
-            AddRow(cZc, "接口地址", zcDock, "留空=自动跟随本机 ZCode 登录");
+            AddRow(cZc, "接口地址", zcDock, "国内 bigmodel.cn / 国际 z.ai（留空自动）");
 
             StackPanel cCommon = AddCard(p1, "通用");
             _cmbRefresh = AddCombo(cCommon, "数据刷新间隔", new string[] { "1", "2", "5", "10", "15", "30" }, _cfg["refresh_minutes"], " 分钟", "余额与额度的后台轮询周期");
@@ -2053,6 +2126,7 @@ namespace AgentHud
         {
             Dictionary<string, string> d = new Dictionary<string, string>(_cfg);
             d["deepseek_key"] = _chkShowKey.IsChecked == true ? _txtKey.Text : _pwdKey.Password;
+            d["bigmodel_key"] = _chkShowBm.IsChecked == true ? _txtBm.Text : _pwdBm.Password;
             d["deepseek_base"] = string.IsNullOrWhiteSpace(_txtDsBase.Text) ? "https://api.deepseek.com" : _txtDsBase.Text.Trim();
             d["zcode_base"] = _txtZcBase.Text.Trim();
             d["refresh_minutes"] = ComboValue(_cmbRefresh, " 分钟");
@@ -2128,6 +2202,8 @@ namespace AgentHud
             Dictionary<string, string> d = CollectUi();
             SecretStore.Set(d["deepseek_key"].Trim());
             d["deepseek_key"] = SecretStore.Get();
+            SecretStore.SetBigModel(d["bigmodel_key"].Trim());
+            d["bigmodel_key"] = SecretStore.GetBigModel();
             string newSkin = d["skin"];
             SettingsData.Save(d);
             SettingsData.SetAutostart(_chkAutostart.IsChecked == true);
