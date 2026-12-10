@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.31.0")]
-[assembly: AssemblyFileVersion("2.9.31.0")]
+[assembly: AssemblyVersion("2.9.32.0")]
+[assembly: AssemblyFileVersion("2.9.32.0")]
 
 namespace AgentHud
 {
@@ -3822,7 +3822,7 @@ namespace AgentHud
             _panel.Margin = new Thickness(0);
             _panel.VerticalAlignment = VerticalAlignment.Top;
             // 分隔线随皮肤：白毛黑线，黑毛白线
-            _sepBrush = light ? Ui.Brush(0x40, 0x00, 0x00, 0x00) : Ui.Brush(0x26, 0xFF, 0xFF, 0xFF);
+            _sepBrush = light ? Ui.Brush(0x59, 0x00, 0x00, 0x00) : Ui.Brush(0x5C, 0xFF, 0xFF, 0xFF);   // v2.9.32：分割线提亮（原 0x40/0x26 太淡不显眼）
             if (_sepTop != null) _sepTop.Background = _sepBrush;
             if (_sepMid != null) _sepMid.Background = _sepBrush;
             ApplySkinColors(light);
@@ -3839,7 +3839,7 @@ namespace AgentHud
         // 把手/文本反色：皮肤应用与启动时都要调（启动时 ApplySkin 先于文本创建，需补调）
         private void ApplySkinColors(bool light)
         {
-            if (_handlePill != null) _handlePill.Background = light ? Ui.Brush(0x50, 0x10, 0x10, 0x14) : Ui.Brush(0x66, 0xFF, 0xFF, 0xFF);
+            if (_handlePill != null) _handlePill.Background = light ? Ui.Brush(0x66, 0x10, 0x10, 0x14) : Ui.Brush(0x99, 0xFF, 0xFF, 0xFF);   // v2.9.32：拖拽条提亮（与分割线同批）
             if (_dsBalanceText != null) _dsBalanceText.Foreground = light ? Ui.Brush(0xE0, 0x14, 0x16, 0x1C) : Ui.Brush(0xFF, 0xF4, 0xF6, 0xFA);
             foreach (TextBlock cap in _ringCaptions)
                 cap.Foreground = light ? Ui.Brush(0x8C, 0x10, 0x10, 0x14) : Ui.Brush(0x99, 0xFF, 0xFF, 0xFF);
