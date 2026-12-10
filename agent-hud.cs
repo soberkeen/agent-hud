@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.26.0")]
-[assembly: AssemblyFileVersion("2.9.26.0")]
+[assembly: AssemblyVersion("2.9.27.0")]
+[assembly: AssemblyFileVersion("2.9.27.0")]
 
 namespace AgentHud
 {
@@ -1255,11 +1255,17 @@ namespace AgentHud
     {
         internal static Mutex _mutex;
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
         [STAThread]
         public static int Main(string[] args)
         {
             try
             {
+                // v2.9.27：Per-Monitor V2（清单 dpiAwareness 在 26300 未注册，改 API 声明；须在创建任何窗口前调用）
+                try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+
                 AppDomain.CurrentDomain.UnhandledException += delegate(object snd, UnhandledExceptionEventArgs ea)
                 {
                     try { System.IO.File.WriteAllText(Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "crash.log"),

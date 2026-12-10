@@ -19,11 +19,5 @@
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
     </application>
   </compatibility>
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
-      <!-- v2.9.26 Per-Monitor V2：DPI 中途变化（改缩放/HDR 切换分辨率）不再被 DWM 位图拉伸放大变糊 -->
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">PerMonitorV2, system</dpiAwareness>
-    </windowsSettings>
-  </application>
+  <!-- DPI：v2.9.27 起 manifest 不再声明，进程入口以 SetProcessDpiAwarenessContext(PMv2) 设置 -->
 </assembly>
