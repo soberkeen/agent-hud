@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.28.0")]
-[assembly: AssemblyFileVersion("2.9.28.0")]
+[assembly: AssemblyVersion("2.9.30.0")]
+[assembly: AssemblyFileVersion("2.9.30.0")]
 
 namespace AgentHud
 {
@@ -1113,7 +1113,7 @@ namespace AgentHud
             _img.Height = size;
             _img.IsHitTestVisible = false;
             _img.RenderTransform = _shift;
-            RenderOptions.SetBitmapScalingMode(_img, BitmapScalingMode.HighQuality);
+            RenderOptions.SetBitmapScalingMode(_img, BitmapScalingMode.LowQuality);   // v2.9.28 软渲染下线性缩放省 CPU（74px 下与高质量肉眼无差）
             SetSheet("normal");
         }
 
@@ -1264,9 +1264,9 @@ namespace AgentHud
             try
             {
                 // v2.9.27：Per-Monitor V2（清单 dpiAwareness 在 26300 未注册，改 API 声明；须在创建任何窗口前调用）
-                try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-                // v2.9.28：软件渲染——小窗无需 GPU，彻底脱离驱动 FECS 挂死/误缩放帧两类呈现异常
-                System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+                try { SetProcessDpiAwarenessContext(new IntPtr(-1)); } catch { }   // 隔离测试：System Aware
+                // v2.9.30：软件渲染已实测回退——240Hz 屏上 WPF 软渲染循环本身常驻 8-16% CPU，得不偿失；
+                // 呈现层异常由 ClipToBounds + 渲染看门狗兜底
 
                 AppDomain.CurrentDomain.UnhandledException += delegate(object snd, UnhandledExceptionEventArgs ea)
                 {
@@ -3316,8 +3316,6 @@ namespace AgentHud
                 _wdRender++;
                 _wdLastRenderMs = Environment.TickCount;
                 int t = (int)(_animClock.Elapsed.TotalMilliseconds);
-                int gap = t - _wdLastTickMs;
-                if (gap > 120) Dbg("animgap=" + gap + "ms");
                 _wdLastTickMs = t;
                 if (!_dfFrozen) _dfPlayer.Advance(t);   // Advance 内部按各自动画的循环时长取帧
                 if (!_zcFrozen) _zcPlayer.Advance(t);
