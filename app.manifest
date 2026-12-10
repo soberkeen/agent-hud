@@ -22,6 +22,8 @@
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <!-- v2.9.26 Per-Monitor V2：DPI 中途变化（改缩放/HDR 切换分辨率）不再被 DWM 位图拉伸放大变糊 -->
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">PerMonitorV2, system</dpiAwareness>
     </windowsSettings>
   </application>
 </assembly>

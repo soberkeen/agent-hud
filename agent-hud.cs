@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.25.0")]
-[assembly: AssemblyFileVersion("2.9.25.0")]
+[assembly: AssemblyVersion("2.9.26.0")]
+[assembly: AssemblyFileVersion("2.9.26.0")]
 
 namespace AgentHud
 {
@@ -3290,6 +3290,16 @@ namespace AgentHud
             // 帧动画：15ms 轮询秒表，帧序号按绝对时间换算（30fps 素材恰好每 33.3ms 一帧）
             // 注意不能用 CompositionTarget.Rendering——窗口静止时 WPF 不渲染，事件不触发，动画会冻结
             _animClock = System.Diagnostics.Stopwatch.StartNew();
+            // v2.9.26 Per-Monitor V2：DPI 变化（改缩放/HDR 切分辨率）后重新贴边定位，避免残留旧缩放错位
+            SourceInitialized += delegate
+            {
+                try
+                {
+                    var src = System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+                    src.AddHook(WndProcDpiRelocate);
+                }
+                catch { }
+            };
             // v2.9.23：动画驱动从 15ms DispatcherTimer（Background 优先级）改为 CompositionTarget.Rendering
             // 帧回调——240Hz 高刷下 Render 优先级队列满载时会饿死 Background 定时器（实测 UI 心跳停 140-361ms，
             // 帧在此时被跳掉=卡顿）；挂渲染帧则与管线同生共死，帧率上限还从 66fps 提到刷新率
@@ -4573,6 +4583,25 @@ namespace AgentHud
                     (int)Math.Round(wa.Width / dpix), (int)Math.Round(wa.Height / dpix));
             }
             catch { var wa = SystemParameters.WorkArea; return new System.Drawing.Rectangle((int)wa.Left, (int)wa.Top, (int)wa.Width, (int)wa.Height); }
+        }
+
+        // v2.9.26：WM_DPICHANGED(0x02E0) → 重新贴边定位（PMv2 下 WPF 原生清晰重绘，位置自行校正）
+        private IntPtr WndProcDpiRelocate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            const int WM_DPICHANGED = 0x02E0;
+            if (msg == WM_DPICHANGED)
+            {
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    try
+                    {
+                        UpdateHeightNow();
+                        if (_dock.Length > 0 && !_fsHidden) SetDockState(_dock, _tucked, false);
+                    }
+                    catch { }
+                }, DispatcherPriority.Background);
+            }
+            return IntPtr.Zero;
         }
 
         private void UpdateDock(bool animate)
