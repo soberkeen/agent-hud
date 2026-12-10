@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.27.0")]
-[assembly: AssemblyFileVersion("2.9.27.0")]
+[assembly: AssemblyVersion("2.9.28.0")]
+[assembly: AssemblyFileVersion("2.9.28.0")]
 
 namespace AgentHud
 {
@@ -1265,6 +1265,8 @@ namespace AgentHud
             {
                 // v2.9.27：Per-Monitor V2（清单 dpiAwareness 在 26300 未注册，改 API 声明；须在创建任何窗口前调用）
                 try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+                // v2.9.28：软件渲染——小窗无需 GPU，彻底脱离驱动 FECS 挂死/误缩放帧两类呈现异常
+                System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
                 AppDomain.CurrentDomain.UnhandledException += delegate(object snd, UnhandledExceptionEventArgs ea)
                 {
@@ -3887,6 +3889,7 @@ namespace AgentHud
                 Height = 76,
                 Background = Brushes.Transparent,   // 保证空隙也能命中
                 Cursor = Cursors.Hand,
+                ClipToBounds = true,                // v2.9.28：角色任何越界呈现裁进槽内，杜绝「突然变大」出框
             };
             g.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs me) { OnRowDown(sec, me.ClickCount >= 2); };
             g.MouseEnter += delegate { HoverDrawer(sec); };
