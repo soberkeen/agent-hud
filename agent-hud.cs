@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.30.0")]
-[assembly: AssemblyFileVersion("2.9.30.0")]
+[assembly: AssemblyVersion("2.9.31.0")]
+[assembly: AssemblyFileVersion("2.9.31.0")]
 
 namespace AgentHud
 {
@@ -1159,12 +1159,9 @@ namespace AgentHud
                 if (dec.Frames == null || dec.Frames.Count == 0) return false;
                 List<BitmapSource> fl = new List<BitmapSource>();
                 List<int> dl = new List<int>();
+                int refW = 0, refH = 0;
                 foreach (BitmapFrame f in dec.Frames)
                 {
-                    double sc = 96.0 / Math.Max(1, f.PixelWidth);
-                    TransformedBitmap tb = new TransformedBitmap(f.Clone(), new ScaleTransform(sc, sc));
-                    tb.Freeze();
-                    fl.Add(tb);
                     int ms = 60;
                     try
                     {
@@ -1176,6 +1173,18 @@ namespace AgentHud
                         }
                     }
                     catch { }
+                    double sc = 96.0 / Math.Max(1, f.PixelWidth);
+                    // v2.9.31：部分帧防御——GIF 局部更新矩形帧（WPF 解码出小于首帧的尺寸）不作为新帧，
+                    // 用上一帧补位该延时；否则局部区域被放大塞满整槽=角色周期性「突然变大」闪帧
+                    if (fl.Count > 0 && (f.PixelWidth != refW || f.PixelHeight != refH))
+                    {
+                        dl[dl.Count - 1] += ms;
+                        continue;
+                    }
+                    refW = f.PixelWidth; refH = f.PixelHeight;
+                    TransformedBitmap tb = new TransformedBitmap(f.Clone(), new ScaleTransform(sc, sc));
+                    tb.Freeze();
+                    fl.Add(tb);
                     dl.Add(ms);
                 }
                 _frameArr = fl.ToArray();
