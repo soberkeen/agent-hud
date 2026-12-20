@@ -113,4 +113,4 @@ tools/            诊断与素材制作工具
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)
