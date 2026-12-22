@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.32.0")]
-[assembly: AssemblyFileVersion("2.9.32.0")]
+[assembly: AssemblyVersion("2.9.33.0")]
+[assembly: AssemblyFileVersion("2.9.33.0")]
 
 namespace AgentHud
 {
@@ -3285,7 +3285,7 @@ namespace AgentHud
             }
             else RefreshData();
             // 前台全屏检测：窗口化全屏游戏/全屏视频铺满屏幕时按设置让位（系统只对真·独占全屏自动让位，无边框窗口需要自己检测）
-            _fsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _fsTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };   // v2.9.33：300ms 让位响应（原 1s，全屏游戏首秒 HUD 仍压在画面上）
             _fsTimer.Tick += delegate { CheckForegroundFullscreen(); };
             _fsTimer.Start();
 
@@ -3297,6 +3297,7 @@ namespace AgentHud
             {
                 try
                 {
+                    if (_fsHidden) return;   // v2.9.33：全屏让位期间不向 DWM 重申 z-order（避免打断游戏翻转合成）
                     IntPtr h = new System.Windows.Interop.WindowInteropHelper(this).Handle;
                     SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
                 }
@@ -3335,6 +3336,23 @@ namespace AgentHud
             _wdLastRender = -1;
             _exePath = Assembly.GetExecutingAssembly().Location;
             try { FileInfo xf0 = new FileInfo(_exePath); if (xf0.Exists) { _exeMtime = xf0.LastWriteTimeUtc; _exeLen = xf0.Length; } } catch { }
+            // v2.9.33 内存纪律：UIA/toast 镜像长会话会堆积 COM 常驻内存（用户实测 400MB）——
+            // 10 分钟一次 Gen2 回收 + 工作集回收，常驻占用回落到 40MB 量级；-dbg 时记录曲线供泄漏分析
+            DispatcherTimer trim = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
+            trim.Tick += delegate
+            {
+                try
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    SetProcessWorkingSetSize(new IntPtr(-1), new IntPtr(-1), new IntPtr(-1));
+                    if (Ui.DebugLogEnabled) Dbg("trim ws=" + (Environment.WorkingSet / 1048576) + "MB gc=" + (GC.GetTotalMemory(false) / 1048576) + "MB");
+                }
+                catch { }
+            };
+            trim.Start();
+
             DispatcherTimer wd = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             wd.Tick += delegate
             {
@@ -3398,7 +3416,7 @@ namespace AgentHud
         private void StartToastWatcher()
         {
             if (!SettingsData.Flag(_cfg, "watch_toasts")) return;
-            _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+            _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };   // v2.9.29 2x：UIA 枚举降频减内存常驻
             // v2.9.22：UIA 枚举挪到线程池——CoreWindow 常驻可见时 UIA FindAll 每次 30-200ms，
             // 在 UI 线程上跑就是 GIF 每 600ms 卡一下的元凶；只有新文本的 RouteToast 回 UI 线程
             _toastTimer.Tick += delegate { ThreadPool.QueueUserWorkItem(delegate { PollToasts(); }); };
@@ -4024,12 +4042,16 @@ namespace AgentHud
                 _fsUsedHide = action != "tuck";
                 CloseDrawersAndUnpin();
                 DismissAllBubbles();
+                // v2.9.33：撤掉置顶——置顶分层窗口压在游戏呈现路径上会打断独立翻转，
+                // RTX HDR/Auto HDR 随之失效；隐藏+非置顶=HUD 完全让路
+                Topmost = false;
                 if (_fsUsedHide) Visibility = Visibility.Hidden;
                 else SetDockState(_dock.Length > 0 ? _dock : "right", true, true);
             }
             else if (!fs && _fsHidden)
             {
                 _fsHidden = false;
+                Topmost = true;                      // v2.9.33：恢复置顶
                 if (_userHidden) return;             // 用户主动藏的，不替他打开
                 if (_fsUsedHide) Visibility = Visibility.Visible;
                 else SetDockState(_dock.Length > 0 ? _dock : "right", false, true);
@@ -4384,6 +4406,7 @@ namespace AgentHud
         private int _dfMoodNow = -1, _zcMoodNow = -1;
 
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+        [DllImport("kernel32.dll")] private static extern bool SetProcessWorkingSetSize(IntPtr hProc, IntPtr min, IntPtr max);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
