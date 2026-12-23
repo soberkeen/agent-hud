@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.33.0")]
-[assembly: AssemblyFileVersion("2.9.33.0")]
+[assembly: AssemblyVersion("2.9.34.0")]
+[assembly: AssemblyFileVersion("2.9.34.0")]
 
 namespace AgentHud
 {
@@ -2860,6 +2860,8 @@ namespace AgentHud
         private System.Diagnostics.Stopwatch _animClock;
         // v2.9.21 渲染看门狗计数器
         private int _wdRender, _wdLastRender, _wdFreeze;
+        // v2.9.34 近期前台记录（无边框全屏鲁棒判定：覆盖显示器的窗口 10s 内当过前台即视同全屏）
+        private readonly Dictionary<IntPtr, DateTime> _fgRecent = new Dictionary<IntPtr, DateTime>();
         // v2.9.25 exe 替换看门狗：部署覆盖运行中的 exe 后自动重启拾取新版本
         private string _exePath;
         private DateTime _exeMtime; private long _exeLen;
@@ -4010,21 +4012,28 @@ namespace AgentHud
             bool fs = false;
             try
             {
-                IntPtr fg = GetForegroundWindow();
                 IntPtr me = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                if (fg != IntPtr.Zero && fg != me)
+                var scr = WF.Screen.FromHandle(me);
+                var b = scr.Bounds;                        // HUD 所在显示器（物理 px）
+                double area = (double)b.Width * b.Height;
+                IntPtr fg = GetForegroundWindow();
+                bool fgCover = WindowCoversMonitor(fg, b, area, me);
+                if (fgCover) _fgRecent[fg] = DateTime.Now;   // 覆盖显示器的窗口记入「近期前台」
+                // v2.9.34：窗口化全屏鲁棒判定——无边框游戏丢焦点（弹通知/切小窗）后仍铺满屏幕，
+                // 10 秒内当过前台的覆盖窗口视同全屏在位；聚焦抖动不再翻转让位状态
+                foreach (IntPtr h in _fgRecent.Keys)
                 {
-                    RECT r;
-                    if (GetWindowRect(fg, out r))
-                    {
-                        var scr = WF.Screen.FromHandle(me);
-                        var b = scr.Bounds;
-                        fs = r.Left <= b.Left + 8 && r.Top <= b.Top + 8 &&
-                             r.Right >= b.Right - 8 && r.Bottom >= b.Bottom - 8;
-                    }
+                    if (h == me) continue;
+                    if (WindowCoversMonitor(h, b, area, me)) { fs = true; break; }
                 }
             }
             catch { }
+
+            // 清理 12 秒未更新的近期前台记录
+            var expiredKeys = new List<IntPtr>();
+            foreach (var kv in _fgRecent)
+                if ((DateTime.Now - kv.Value).TotalSeconds > 12) expiredKeys.Add(kv.Key);
+            foreach (IntPtr k in expiredKeys) _fgRecent.Remove(k);
 
             // v2.9.22 防抖：判定闪烁（无边框游戏/覆盖层/前台瞬切）会让 HUD 整体隐现；
             // 需连续 2 拍（2 秒）一致才应用切换
@@ -4056,6 +4065,21 @@ namespace AgentHud
                 if (_fsUsedHide) Visibility = Visibility.Visible;
                 else SetDockState(_dock.Length > 0 ? _dock : "right", false, true);
             }
+        }
+
+        // 窗口是否覆盖 HUD 所在显示器 ≥95%（无边框全屏/独占全屏/全屏视频统一判定）
+        private bool WindowCoversMonitor(IntPtr h, System.Drawing.Rectangle b, double area, IntPtr myHwnd)
+        {
+            if (h == IntPtr.Zero || h == myHwnd) return false;
+            if (!IsWindowVisible(h)) return false;
+            if ((GetWindowLongEx(h, -20) & 0x80) != 0) return false;   // WS_EX_TOOLWINDOW
+            int cloak = 0;
+            try { if (DwmGetCloakedAttr(h, 14, out cloak, 4) == 0 && cloak != 0) return false; } catch { }
+            RECT r;
+            if (!GetWindowRect(h, out r)) return false;
+            // 严格铺满判定（8px 容差）：最大化窗口盖住工作区但任务栏那条不盖，不算全屏
+            return r.Left <= b.Left + 8 && r.Top <= b.Top + 8 &&
+                   r.Right >= b.Right - 8 && r.Bottom >= b.Bottom - 8;
         }
 
         private void RestoreFromFullscreen()
@@ -4407,6 +4431,8 @@ namespace AgentHud
 
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
         [DllImport("kernel32.dll")] private static extern bool SetProcessWorkingSetSize(IntPtr hProc, IntPtr min, IntPtr max);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLongEx(IntPtr hWnd, int nIndex);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetCloakedAttr(IntPtr hwnd, int attr, out int val, int size);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
