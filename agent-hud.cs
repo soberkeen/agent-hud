@@ -49,8 +49,8 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 [assembly: AssemblyDescription("Agent HUD：HDR 开关 + DeepSeek 余额 + GLM 订阅用量悬浮侧边栏")]
 [assembly: AssemblyCompany("Agent HUD Project")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Agent HUD Project")]
-[assembly: AssemblyVersion("2.9.34.0")]
-[assembly: AssemblyFileVersion("2.9.34.0")]
+[assembly: AssemblyVersion("2.9.35.0")]
+[assembly: AssemblyFileVersion("2.9.35.0")]
 
 namespace AgentHud
 {
@@ -145,7 +145,7 @@ namespace AgentHud
             if (DisplayConfigGetDeviceInfo(ref info) != 0) return -1;
             int v = (int)info.value;
             if ((v & 0x3) == 0x3) return 2;
-            if ((v & 0x1) != 0) return GetSdrWhite() > 1000 ? 2 : 1;
+            if ((v & 0x1) != 0) return SdrWhiteOf(ref p) > 1000 ? 2 : 1;   // 复用已查到的 path，不二次 QueryDisplayConfig
             return 1;
         }
 
@@ -154,6 +154,11 @@ namespace AgentHud
         {
             DISPLAYCONFIG_PATH_INFO p;
             if (!FindPrimary(out p)) return -2;
+            return SdrWhiteOf(ref p);
+        }
+
+        private static int SdrWhiteOf(ref DISPLAYCONFIG_PATH_INFO p)
+        {
             DISPLAYCONFIG_SDR_WHITE_LEVEL info = new DISPLAYCONFIG_SDR_WHITE_LEVEL();
             info.header.type = 11;  // DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
             info.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_SDR_WHITE_LEVEL));
@@ -1071,163 +1076,148 @@ namespace AgentHud
             catch { return null; }
         }
 
-        public static Image IconImage(string resName, double size)
-        {
-            Image img = new Image
-            {
-                Width = size, Height = size,
-                Source = ResImage(resName),
-            };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-            return img;
-        }
-
         public static void OpenUrl(string url)
         {
             try { System.Diagnostics.Process.Start(url); } catch { }
         }
     }
 
-    // ---------- 帧动画播放器（精灵图 + 乒乓循环，按额度状态切表） ----------
+    // ---------- 帧动画播放器：GIF / PNG 精灵图统一为「独立帧组 + 每帧延时」，按额度状态切表 ----------
     internal class FramePlayer
     {
+        private const int FrameW = 96;   // 帧统一物化到 96×96（显示 74，余量留给高 DPI）
         private readonly Image _img = new Image();
-        private readonly string _prefix;      // assets 文件名前缀，如 "anim-df-"
-        private readonly string _fallbackRes; // 全部缺失时的静态兜底（内嵌资源）
-        private readonly Dictionary<string, BitmapSource> _cache = new Dictionary<string, BitmapSource>();
+        private readonly string _prefix, _fallbackRes;
+        private BitmapSource[] _frames;   // 冻结的独立位图（不引用解码器——否则整张 GIF 的全尺寸解码帧常驻内存）
+        private int[] _cum;               // 到第 i 帧结束的累计毫秒（严格递增，供二分）
+        private int _loopMs, _cur = -1, _curStart, _curEnd, _loadSeq;
         private string _sheet;
-        private int _frames = 1;
-        private BitmapSource[] _frameArr;     // GIF 模式：独立帧
-        private int[] _delays;                // GIF 模式：每帧延时 ms
-        private bool _sheetMode = true;       // true=PNG 精灵图裁切 / false=独立帧数组
-        private int _loopMs;                  // GIF 模式：整圈毫秒
-        private const int FrameW = 96, FrameH = 96;
-
-        private readonly TranslateTransform _shift = new TranslateTransform();
 
         public FramePlayer(string prefix, double size, string fallbackRes)
         {
-            _prefix = prefix;
-            _fallbackRes = fallbackRes;
-            _img.Width = size;
-            _img.Height = size;
+            _prefix = prefix; _fallbackRes = fallbackRes;
+            _img.Width = size; _img.Height = size;
             _img.IsHitTestVisible = false;
-            _img.RenderTransform = _shift;
-            RenderOptions.SetBitmapScalingMode(_img, BitmapScalingMode.LowQuality);   // v2.9.28 软渲染下线性缩放省 CPU（74px 下与高质量肉眼无差）
+            RenderOptions.SetBitmapScalingMode(_img, BitmapScalingMode.LowQuality);   // 线性缩放省 CPU（74px 下与高质量肉眼无差）
             SetSheet("normal");
         }
 
         public Image Visual { get { return _img; } }
 
-        // 紧张档发抖：小幅水平位移
-        public void ShiftX(double x) { _shift.X = x; }
-
-        private string _lastKey;
-
+        // 切表：同表幂等；解码放线程池（GIF 上百帧解码 100-300ms，在 UI 线程做会让动画卡一下），完成后回 UI 线程换帧组
         public void SetSheet(string key)
         {
-            _lastKey = key;
             if (_sheet == key) return;
-            // 1) 用户自制 GIF（assets\anim-XX-<状态>.gif）
-            string gif = Path.Combine(Assets.Dir(), _prefix + key + ".gif");
-            if (LoadGif(gif)) { _sheet = key; SetFrame(0); return; }
-            // 2) PNG 精灵图（流水线产物）
-            BitmapSource bmp = Assets.Load(_prefix + key + ".png", _fallbackRes);
-            if (bmp == null) { _sheet = null; return; }
-            _frameArr = null; _delays = null; _sheetMode = true;
-            _frames = Math.Max(1, bmp.PixelWidth / FrameW);
-            _loopMs = _frames * 33;
             _sheet = key;
-            SetFrame(0);
+            int seq = ++_loadSeq;
+            Dispatcher ui = Dispatcher.CurrentDispatcher;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                BitmapSource[] fr; int[] dl;
+                if (!LoadSheet(key, out fr, out dl)) return;   // 素材全缺：保留旧帧组
+                // 解码器及其全尺寸解码帧只靠终结器释放，且此刻才真正不可达（LoadSheet 已返回）——收一次，
+                // 否则每切一次表就有一张 GIF 的 256² 全帧挂在私有内存里等下一次 Gen2
+                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                ui.BeginInvoke((Action)delegate
+                {
+                    if (seq != _loadSeq) return;   // 期间又切了表：本组作废
+                    _frames = fr; _cur = -1;
+                    _cum = new int[dl.Length];
+                    for (int i = 0; i < dl.Length; i++) _cum[i] = (i > 0 ? _cum[i - 1] : 0) + dl[i];
+                    _loopMs = _cum[dl.Length - 1];
+                }, DispatcherPriority.Background);
+            });
         }
 
-        // 设置保存/素材更换后调用：清缓存重新加载（无需重启）
-        public void Reload()
+        // 设置保存/素材更换后强制重载（无需重启）
+        public void Reload() { string k = _sheet; _sheet = null; if (k != null) SetSheet(k); }
+
+        // 按绝对时间推进（时基由 Widget 的秒表提供）。240Hz 回调里绝大多数落在当前帧时窗内 → O(1) 直返
+        public void Advance(int elapsedMs)
         {
-            _cache.Clear();
-            string k = _lastKey;
-            _sheet = null; _lastKey = null;
-            if (k != null) SetSheet(k);
+            if (_frames == null || _cum == null || _loopMs <= 0) return;
+            int t = ((elapsedMs % _loopMs) + _loopMs) % _loopMs;
+            if (_cur >= 0 && t >= _curStart && t < _curEnd) return;
+            int i = Array.BinarySearch(_cum, t);
+            if (i >= 0) i++; else i = ~i;   // 落在 [cum[i-1], cum[i]) 的帧；恰在边界上属于下一帧
+            if (i >= _frames.Length) i = _frames.Length - 1;
+            _cur = i; _curStart = i > 0 ? _cum[i - 1] : 0; _curEnd = _cum[i];
+            _img.Source = _frames[i];
         }
 
-        private bool LoadGif(string path)
+        // 素材优先级：assets\anim-XX-<状态>.gif → 同名 PNG 精灵图 → 内嵌静态图标
+        private bool LoadSheet(string key, out BitmapSource[] frames, out int[] delays)
         {
+            frames = null; delays = null;
             try
             {
-                if (!File.Exists(path)) return false;
-                GifBitmapDecoder dec = new GifBitmapDecoder(new Uri(path), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-                if (dec.Frames == null || dec.Frames.Count == 0) return false;
                 List<BitmapSource> fl = new List<BitmapSource>();
                 List<int> dl = new List<int>();
-                int refW = 0, refH = 0;
-                foreach (BitmapFrame f in dec.Frames)
+                string gif = Path.Combine(Assets.Dir(), _prefix + key + ".gif");
+                if (File.Exists(gif))
                 {
-                    int ms = 60;
-                    try
+                    int refW = 0, refH = 0;
+                    GifBitmapDecoder dec = new GifBitmapDecoder(new Uri(gif), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    foreach (BitmapFrame f in dec.Frames)
                     {
-                        BitmapMetadata md = f.Metadata as BitmapMetadata;
-                        if (md != null)
+                        int ms = 60;
+                        try
                         {
-                            object d = md.GetQuery("/grctlext/Delay");   // 单位 1/100 秒
-                            if (d != null) ms = Math.Max(20, Math.Min(500, Convert.ToInt32(d) * 10));
+                            BitmapMetadata md = f.Metadata as BitmapMetadata;
+                            if (md != null)
+                            {
+                                object d = md.GetQuery("/grctlext/Delay");   // 单位 1/100 秒
+                                if (d != null) ms = Math.Max(20, Math.Min(500, Convert.ToInt32(d) * 10));
+                            }
                         }
+                        catch { }
+                        // v2.9.31：部分帧防御——GIF 局部更新矩形帧（WPF 解码出小于首帧的尺寸）不作为新帧，
+                        // 用上一帧补位该延时；否则局部区域被放大塞满整槽=角色周期性「突然变大」闪帧
+                        if (fl.Count > 0 && (f.PixelWidth != refW || f.PixelHeight != refH)) { dl[dl.Count - 1] += ms; continue; }
+                        refW = f.PixelWidth; refH = f.PixelHeight;
+                        double sc = FrameW / (double)Math.Max(1, refW);
+                        fl.Add(Materialize(new TransformedBitmap(f, new ScaleTransform(sc, sc))));
+                        dl.Add(ms);
                     }
-                    catch { }
-                    double sc = 96.0 / Math.Max(1, f.PixelWidth);
-                    // v2.9.31：部分帧防御——GIF 局部更新矩形帧（WPF 解码出小于首帧的尺寸）不作为新帧，
-                    // 用上一帧补位该延时；否则局部区域被放大塞满整槽=角色周期性「突然变大」闪帧
-                    if (fl.Count > 0 && (f.PixelWidth != refW || f.PixelHeight != refH))
-                    {
-                        dl[dl.Count - 1] += ms;
-                        continue;
-                    }
-                    refW = f.PixelWidth; refH = f.PixelHeight;
-                    TransformedBitmap tb = new TransformedBitmap(f.Clone(), new ScaleTransform(sc, sc));
-                    tb.Freeze();
-                    fl.Add(tb);
-                    dl.Add(ms);
                 }
-                _frameArr = fl.ToArray();
-                _delays = dl.ToArray();
-                _frames = _frameArr.Length;
-                _sheetMode = false;
-                _loopMs = 0;
-                foreach (int x in _delays) _loopMs += x;
-                return _frames > 0;
+                else
+                {
+                    // PNG 精灵图（≥2 格横排）或内嵌静态图标（单帧）。v2.9.35 修复：旧实现 _cache 从不填充，
+                    // SetFrame 永远直返——GIF 缺失时兜底图标根本显示不出来
+                    BitmapSource bmp = Assets.Load(_prefix + key + ".png", _fallbackRes);
+                    if (bmp == null) return false;
+                    int n = Math.Max(1, bmp.PixelWidth / FrameW);
+                    for (int i = 0; i < n; i++)
+                    {
+                        BitmapSource cell = bmp;
+                        if (n > 1) cell = new CroppedBitmap(bmp, new Int32Rect(i * FrameW, 0, FrameW, FrameW));
+                        else if (bmp.PixelWidth != FrameW)
+                        {
+                            double sc = FrameW / (double)Math.Max(1, bmp.PixelWidth);
+                            cell = new TransformedBitmap(bmp, new ScaleTransform(sc, sc));
+                        }
+                        fl.Add(Materialize(cell));
+                        dl.Add(33);
+                    }
+                }
+                if (fl.Count == 0) return false;
+                frames = fl.ToArray(); delays = dl.ToArray();
+                return true;
             }
             catch { return false; }
         }
 
-        // 按绝对时间推进到对应帧（时基由 Widget 的秒表提供）
-        public void Advance(int elapsedMs)
+        // 物化成独立 96px 位图：TransformedBitmap/CroppedBitmap 只是解码帧上的视图，会让整张 GIF 的
+        // 256² 全尺寸帧常驻（上百帧 ≈ 26MB/表）；拷贝像素后解码器即可整体回收
+        private static BitmapSource Materialize(BitmapSource src)
         {
-            if (_sheetMode) { SetFrame(elapsedMs / 33); return; }          // 精灵图 30fps
-            if (_loopMs <= 0) return;
-            int t = ((elapsedMs % _loopMs) + _loopMs) % _loopMs;
-            int acc = 0;
-            for (int i = 0; i < _delays.Length; i++)
-            {
-                acc += _delays[i];
-                if (t < acc) { ShowFrameArr(i); return; }
-            }
-            ShowFrameArr(_delays.Length - 1);
-        }
-
-        private void ShowFrameArr(int i)
-        {
-            if (_frameArr == null || _frameArr.Length == 0) return;
-            i = Math.Max(0, Math.Min(_frameArr.Length - 1, i));
-            if (i != _lastShownArr) { _lastShownArr = i; _img.Source = _frameArr[i]; }
-        }
-        private int _lastShownArr = -1;
-
-        public void SetFrame(int i)
-        {
-            if (!_sheetMode || _sheet == null || _frames <= 0) return;
-            BitmapSource bmp;
-            if (!_cache.TryGetValue(_sheet, out bmp) || bmp == null) return;
-            i = ((i % _frames) + _frames) % _frames;   // 循环取帧
-            _img.Source = new CroppedBitmap(bmp, new Int32Rect(i * FrameW, 0, FrameW, FrameH));
+            if (src.Format.BitsPerPixel != 32) src = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            int w = src.PixelWidth, h = src.PixelHeight;
+            byte[] buf = new byte[w * h * 4];
+            src.CopyPixels(buf, w * 4, 0);
+            BitmapSource bs = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, buf, w * 4);
+            bs.Freeze();
+            return bs;
         }
     }
 
@@ -1273,14 +1263,14 @@ namespace AgentHud
             try
             {
                 // v2.9.27：Per-Monitor V2（清单 dpiAwareness 在 26300 未注册，改 API 声明；须在创建任何窗口前调用）
-                try { SetProcessDpiAwarenessContext(new IntPtr(-1)); } catch { }   // 隔离测试：System Aware
+                // v2.9.35：v2.9.30 隔离测试时误改成 System Aware(-1) 未还原——多屏混合缩放会发虚且 WM_DPICHANGED 永不触发，恢复 PMv2
+                try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
                 // v2.9.30：软件渲染已实测回退——240Hz 屏上 WPF 软渲染循环本身常驻 8-16% CPU，得不偿失；
                 // 呈现层异常由 ClipToBounds + 渲染看门狗兜底
 
                 AppDomain.CurrentDomain.UnhandledException += delegate(object snd, UnhandledExceptionEventArgs ea)
                 {
-                    try { System.IO.File.WriteAllText(Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "crash.log"),
-                        DateTime.Now + " APPDOMAIN\r\n" + ea.ExceptionObject + "\r\n"); } catch { }
+                    try { LogErr("APPDOMAIN", ea.ExceptionObject.ToString()); } catch { }
                 };
                 LegacyMigrator.Run();
                 // 只把 -/ 开头的参数当 CLI 命令；其余杂散参数（如快捷方式残留）忽略，直接进 GUI
@@ -1604,22 +1594,63 @@ namespace AgentHud
             }
             EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\AgentHudShow");
             Widget w = new Widget(showEvent);
+            _widget = w;
             w.MockCycle = mockCycle;
-            w.Show();
+            // 开机自启/自愈重启/部署重启撞上全屏应用：先建句柄判一次，铺满就不 Show（否则 HUD 在游戏画面上闪 1 秒才让位）
+            if (!w.HideIfFullscreenAtStartup()) w.Show();
             if (hoverDebug != null) w.DebugHover(hoverDebug);
             if (pinTest) w.DebugPinTest();
             if (hoverTest) w.DebugHoverTest();
             if (openSettings) w.OpenSettings();
             if (popupDebug != null) w.DebugPopup(popupDebug);
             w.Start();          // v1.3 起漏掉过这行：轮询/数据刷新定时器全靠它
-            Dispatcher.CurrentDispatcher.UnhandledException += delegate(object snd, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs ea)
-            {
-                try { System.IO.File.WriteAllText(Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "crash.log"),
-                    DateTime.Now + " DISPATCHER\r\n" + ea.Exception + "\r\n"); } catch { }
-                ea.Handled = false;
-            };
+            Dispatcher.CurrentDispatcher.UnhandledException += OnDispatcherException;
             Dispatcher.Run();   // 无 Application 对象，手动泵消息；Widget.Closed 里 BeginInvokeShutdown
             return 0;
+        }
+
+        private static Widget _widget;
+        private static int _uceCount;
+        private static DateTime _uceWindowStart = DateTime.MinValue;
+
+        // v2.9.35 异常策略：单次异常不再终结进程（crash.log 实录 UCEERR_RENDERTHREADFAILURE 在 WM_WINDOWPOSCHANGED
+        // 内击穿进程，看门狗来不及救）。渲染通道死亡（HRESULT 0x8898xxxx）60 秒内连出 5 次才自愈重启；其余记日志继续跑
+        private static void OnDispatcherException(object snd, DispatcherUnhandledExceptionEventArgs ea)
+        {
+            bool renderDead = false;
+            for (Exception ex = ea.Exception; ex != null; ex = ex.InnerException)
+            {
+                COMException ce = ex as COMException;
+                if (ce != null && ((uint)ce.ErrorCode >> 16) == 0x8898) { renderDead = true; break; }
+            }
+            LogErr("DISPATCHER" + (renderDead ? "/RENDER" : ""), ea.Exception.ToString());
+            if (renderDead)
+            {
+                DateTime now = DateTime.Now;
+                if ((now - _uceWindowStart).TotalSeconds > 60) { _uceWindowStart = now; _uceCount = 0; }
+                if (++_uceCount >= 5 && _widget != null) { _uceCount = 0; _widget.RestartSelf("RENDER-CHANNEL-DEAD"); }
+            }
+            ea.Handled = true;
+        }
+
+        private static DateTime _lastLogAt = DateTime.MinValue;
+        private static int _logSuppressed;
+
+        // crash.log 追加：限速 5 条/秒（渲染通道死亡时每帧都抛）+ 128KB 封顶后重写，日志永不撑爆磁盘
+        internal static void LogErr(string tag, string text)
+        {
+            try
+            {
+                DateTime now = DateTime.Now;
+                if ((now - _lastLogAt).TotalMilliseconds < 200) { _logSuppressed++; return; }
+                _lastLogAt = now;
+                string p = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "crash.log");
+                FileInfo fi = new FileInfo(p);
+                if (fi.Exists && fi.Length > 128 * 1024) File.WriteAllText(p, "");
+                File.AppendAllText(p, now + " " + tag + (_logSuppressed > 0 ? "（同类 +" + _logSuppressed + " 条已合并）" : "") + "\r\n" + text + "\r\n", Encoding.UTF8);
+                _logSuppressed = 0;
+            }
+            catch { }
         }
     }
 
@@ -2217,74 +2248,24 @@ namespace AgentHud
                 return;
             }
             Dictionary<string, string> d = CollectUi();
-            SecretStore.Set(d["deepseek_key"].Trim());
-            d["deepseek_key"] = SecretStore.Get();
-            SecretStore.SetBigModel(d["bigmodel_key"].Trim());
-            d["bigmodel_key"] = SecretStore.GetBigModel();
-            string newSkin = d["skin"];
-            SettingsData.Save(d);
-            SettingsData.SetAutostart(_chkAutostart.IsChecked == true);
-            _saved = true;
-            _host.ApplyConfigChanged();
-            Close();
-        }
-    }
-
-    // ---------- 真毛玻璃：SetWindowCompositionAttribute + ACRYLICBLURBEHIND ----------
-    internal static class AccentGlass
-    {
-        [StructLayout(LayoutKind.Sequential)]
-        private struct AccentPolicy
-        {
-            public int AccentState;      // 4 = ACRYLICBLURBEHIND
-            public int AccentFlags;
-            public uint GradientColor;   // AABBGGRR：模糊后的色调叠加
-            public int AnimationId;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        private struct WCAData
-        {
-            public int Attribute;        // 19 = WCA_ACCENT_POLICY
-            public IntPtr Data;
-            public int SizeOfData;
-        }
-        [DllImport("user32.dll")] private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WCAData data);
-
-        private const int WCA_ACCENT_POLICY = 19;
-        private const int ACCENT_ACRYLIC = 4;
-
-        // tint = #AARRGGBB
-        public static void Apply(IntPtr hwnd, string tint)
-        {
-            uint abgr = 0xC8141E26;   // 默认暗磨砂 #C8141E26
             try
             {
-                if (!string.IsNullOrEmpty(tint) && tint.Length == 8)
-                {
-                    uint a = Convert.ToUInt32(tint.Substring(0, 2), 16);
-                    uint r = Convert.ToUInt32(tint.Substring(2, 2), 16);
-                    uint g = Convert.ToUInt32(tint.Substring(4, 2), 16);
-                    uint b = Convert.ToUInt32(tint.Substring(6, 2), 16);
-                    abgr = (a << 24) | (b << 16) | (g << 8) | r;
-                }
+                SecretStore.Set(d["deepseek_key"].Trim());
+                d["deepseek_key"] = SecretStore.Get();
+                SecretStore.SetBigModel(d["bigmodel_key"].Trim());
+                d["bigmodel_key"] = SecretStore.GetBigModel();
+                SettingsData.Save(d);
+                SettingsData.SetAutostart(_chkAutostart.IsChecked == true);
+                _saved = true;
+                _host.ApplyConfigChanged();
+                Close();
             }
-            catch { }
-            AccentPolicy pol = new AccentPolicy();
-            pol.AccentState = ACCENT_ACRYLIC;
-            pol.AccentFlags = 2;
-            pol.GradientColor = abgr;
-            pol.AnimationId = 0;
-            IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(AccentPolicy)));
-            try
+            catch (Exception ex)
             {
-                Marshal.StructureToPtr(pol, ptr, false);
-                WCAData d = new WCAData();
-                d.Attribute = WCA_ACCENT_POLICY;
-                d.Data = ptr;
-                d.SizeOfData = Marshal.SizeOf(typeof(AccentPolicy));
-                SetWindowCompositionAttribute(hwnd, ref d);
+                // 凭据管理器/ini 写入失败（服务未启动、文件只读）不该闪退——留在设置页报错，改动可重试
+                _testResult.Text = "保存失败：" + ex.Message;
+                _testResult.Foreground = Ui.Brush(0xFF, 0xFF, 0xB0, 0xB0);
             }
-            finally { Marshal.FreeHGlobal(ptr); }
         }
     }
 
@@ -2301,16 +2282,6 @@ namespace AgentHud
         private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
 
-        // Win11 22H2 = build 22621
-        public static bool Supported
-        {
-            get
-            {
-                try { return Environment.OSVersion.Version.Build >= 22621; }
-                catch { return false; }
-            }
-        }
-
         public static void Apply(IntPtr hwnd, bool enable, bool darkMode)
         {
             int dark = darkMode ? 1 : 0, acrylic = enable ? 3 : 1, round = 2;
@@ -2325,15 +2296,7 @@ namespace AgentHud
     // ---------- 面板皮肤 ----------
     internal static class Skins
     {
-        public static bool IsAcrylic(string skin) { return skin == "blur-dark" || skin == "blur-light"; }
-
         public static bool IsLight(string skin) { return skin == "blur-light" || skin == "dock"; }
-
-        // 顶部高光层已移除：暗纱材质上它表现为 HDR 钮区域泛白
-        public static Border GlossOverlay(string skin)
-        {
-            return null;
-        }
     }
 
     // ---------- 事件通道：drop 目录 + 响应目录（hooks/第三方写入，HUD 监听弹出） ----------
@@ -2431,7 +2394,13 @@ namespace AgentHud
             {
                 try
                 {
-                    if (_queue.Count == 0 || DateTime.Now < _busyUntil) return;
+                    // 队列排空且不在播放中 → 停泵（原实现启动后 100ms 定时器永不停，白占 UI 线程 10 次/秒）
+                    if (_queue.Count == 0)
+                    {
+                        if (DateTime.Now >= _busyUntil) _pump.Stop();
+                        return;
+                    }
+                    if (DateTime.Now < _busyUntil) return;
                     string which = _queue.Dequeue();
                     if (which == "fish")
                     {
@@ -2519,16 +2488,12 @@ namespace AgentHud
         private readonly DispatcherTimer _life;
         private Border _tail;
         private Grid _outer;
-        private string _tailSide = "right";
-        private double _tailY;
-        private bool _darkText;
         public event Action<NotifyBubble, string> ButtonClick;   // 确认按钮（label）
         public event Action<NotifyBubble> Closed;
 
         public NotifyBubble(string id, string app, string kind, string title, string body, string[] buttons, int timeoutSec, Brush frameBrush, bool darkText)
         {
             Id = id; App = app; Kind = kind;
-            _darkText = darkText;
             Popup = new Popup();
             Popup.AllowsTransparency = true;
             Popup.StaysOpen = true;
@@ -2593,13 +2558,10 @@ namespace AgentHud
 
         public bool Visible { get { return Popup.IsOpen; } }
 
-        public double Width { get { return _frame.ActualWidth > 0 ? _frame.ActualWidth : 264; } }
-
         // 展开定位：edgeX = 气泡尾侧的屏幕 X（紧贴 HUD 边缘）；tailSide = 尾巴在气泡左/右缘；anchorY = 角色 Y
-        // 气泡尺寸自适应文本（MinWidth/MaxWidth 由 WPF 自动计算），Loaded 后微调使尾侧紧贴 HUD 边缘
+        // 气泡尺寸自适应文本，Loaded 后微调使尾侧紧贴 HUD 边缘
         public void OpenAt(double edgeX, double anchorY, string tailSide, double top)
         {
-            _tailSide = tailSide; _tailY = anchorY;
             bool tailRight = tailSide == "right";
             // edgeX = 气泡尾侧边缘的屏幕 X：尾在右（气泡在 HUD 左）→ 左缘 = edgeX - 宽度；
             // 尾在左（气泡在 HUD 右）→ 左缘 = edgeX。v2.9.2 重构时两分支写反，气泡整面盖住 HUD。
@@ -2634,11 +2596,10 @@ namespace AgentHud
             if (Popup.IsOpen) { Popup.IsOpen = false; if (Closed != null) Closed(this); }
         }
 
-        public void Restyle(Brush frameBrush, bool darkText, bool isDock)
+        public void Restyle(Brush frameBrush, bool darkText)
         {
             _frame.Background = frameBrush;
             if (_tail != null) _tail.Background = frameBrush;
-            _darkText = darkText;
             _title.Foreground = darkText ? Ui.Brush(0xF0, 0x14, 0x16, 0x1C) : Ui.Brush(0xFF, 0xF4, 0xF6, 0xFA);
             _body.Foreground = darkText ? Ui.Brush(0xD0, 0x30, 0x32, 0x3A) : Ui.Brush(0xCC, 0xCC, 0xCC, 0xCC);
             foreach (Button b in _btnRow == null ? new Button[0] : _btnRow.Children.OfType<Button>())
@@ -2862,13 +2823,17 @@ namespace AgentHud
         private int _wdRender, _wdLastRender, _wdFreeze;
         // v2.9.34 近期前台记录（无边框全屏鲁棒判定：覆盖显示器的窗口 10s 内当过前台即视同全屏）
         private readonly Dictionary<IntPtr, DateTime> _fgRecent = new Dictionary<IntPtr, DateTime>();
+        private readonly List<IntPtr> _fgExpired = new List<IntPtr>();   // 过期键复用列表（300ms 一拍，稳态零分配）
         // v2.9.25 exe 替换看门狗：部署覆盖运行中的 exe 后自动重启拾取新版本
         private string _exePath;
         private DateTime _exeMtime; private long _exeLen;
         private DateTime _startAt = DateTime.Now;
         private bool _exeChanging; private DateTime _exeNewMtime; private long _exeNewLen;
-        private int _wdLastTickMs;   // v2.9.22 仪表：UI 心跳实际间隔
-        private int _wdLastRenderMs; // v2.9.22 仪表：最近渲染帧时刻
+        // v2.9.35 渲染订阅开关：藏起/贴边半隐藏时摘掉 CompositionTarget.Rendering，WPF 停止逐帧渲染（零 CPU）
+        private bool _animOn;
+        // v2.9.35 全屏让位期间暂存的确认请求（退出全屏后未超时的再弹）
+        private readonly List<DropReq> _fsQueue = new List<DropReq>();
+        private int _toastBusy;   // UIA 轮询互斥（上一轮未完不叠加）
         private readonly HashSet<string> _seenToastTexts = new HashSet<string>();
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -2924,10 +2889,7 @@ namespace AgentHud
         private int _lastState = -99;
         private DateTime _downAt;
 
-        public string Dock { get { return _dock; } }
         public Dictionary<string, string> CurrentConfig { get { return _cfg; } }
-        public DsInfo LatestDs { get { return _ds; } }
-        public ZcInfo LatestZc { get { return _zc; } }
 
         public Widget(EventWaitHandle showEvent)
         {
@@ -2955,7 +2917,7 @@ namespace AgentHud
             _panel.Child = panelGrid;
             panelGrid.Children.Add(stack);
             _panelGrid = panelGrid;
-            ApplySkin(SettingsData.Load());       // 需在 _panelGrid 就绪后调用（会插高光层）
+            ApplySkin(_cfg);   // 复用已加载配置（原实现再 Load 一次：多读一遍 ini + 两次凭据管理器）
             _root = new Grid { Cursor = Cursors.Hand };
             _root.Children.Add(_panel);
             Content = _root;
@@ -3207,6 +3169,21 @@ namespace AgentHud
             {
                 if (WindowState != WindowState.Normal) WindowState = WindowState.Normal;   // 兜底弹回
             };
+            // v2.9.26 Per-Monitor V2：DPI 变化后重新贴边定位。v2.9.35：订阅挪进构造函数——原先写在 Start() 里，
+            // 而 RunGui 先 Show() 后 Start()，事件早已触发，这个钩子从来没挂上过
+            SourceInitialized += delegate
+            {
+                try
+                {
+                    IntPtr h = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                    System.Windows.Interop.HwndSource.FromHwnd(h).AddHook(WndProcHook);
+                    // v2.9.35：熄屏/锁屏感知——停 GIF 渲染省电，且让渲染看门狗在这段时间静默
+                    Guid displayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");   // GUID_CONSOLE_DISPLAY_STATE
+                    RegisterPowerSettingNotification(h, ref displayState, 0);
+                    WTSRegisterSessionNotification(h, 0);
+                }
+                catch { }
+            };
             Closed += delegate
             {
                 _pollTimer.Stop();
@@ -3291,67 +3268,56 @@ namespace AgentHud
             _fsTimer.Tick += delegate { CheckForegroundFullscreen(); };
             _fsTimer.Start();
 
-            // 粘性置顶：浏览器等窗口带残留置顶标志/前台提升时会盖住侧边栏，
-            // 每 2 秒重新声明一次 TOPMOST（不移动不激活），被盖后最多 2 秒自动浮回
-            new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle();
+            // 粘性置顶：浏览器等窗口带残留置顶标志/前台提升时会盖住侧边栏。只在别的进程有可见窗口压在 HUD
+            // 上方时才重申 TOPMOST（原实现无条件每 2 秒 SetWindowPos 一次，正常态白扰动 DWM）；同进程的
+            // 设置页/气泡/tooltip 跳过（否则会把自家 tooltip 压到 HUD 底下）
+            uint myPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
             DispatcherTimer sticky = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             sticky.Tick += delegate
             {
                 try
                 {
-                    if (_fsHidden) return;   // v2.9.33：全屏让位期间不向 DWM 重申 z-order（避免打断游戏翻转合成）
-                    IntPtr h = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+                    if (_fsHidden || _userHidden) return;   // v2.9.33：全屏让位期间不向 DWM 重申 z-order（避免打断游戏翻转合成）
+                    IntPtr h = new System.Windows.Interop.WindowInteropHelper(this).Handle, p = GetWindow(h, GW_HWNDPREV);
+                    while (p != IntPtr.Zero)
+                    {
+                        uint pid; GetWindowThreadProcessId(p, out pid);
+                        if (pid != myPid && IsWindowVisible(p)) { SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE); break; }
+                        p = GetWindow(p, GW_HWNDPREV);
+                    }
                 }
                 catch { }
             };
             sticky.Start();
 
-            // 帧动画：15ms 轮询秒表，帧序号按绝对时间换算（30fps 素材恰好每 33.3ms 一帧）
-            // 注意不能用 CompositionTarget.Rendering——窗口静止时 WPF 不渲染，事件不触发，动画会冻结
+            // 帧动画：v2.9.23 起挂 CompositionTarget.Rendering（240Hz 下 Background 定时器会被 Render 队列饿死，
+            // 实测 UI 心跳停 140-361ms=卡顿）。v2.9.35：订阅可摘——藏起/贴边半隐藏时 SetAnimPaused(true)
             _animClock = System.Diagnostics.Stopwatch.StartNew();
-            // v2.9.26 Per-Monitor V2：DPI 变化（改缩放/HDR 切分辨率）后重新贴边定位，避免残留旧缩放错位
-            SourceInitialized += delegate
-            {
-                try
-                {
-                    var src = System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle);
-                    src.AddHook(WndProcDpiRelocate);
-                }
-                catch { }
-            };
-            // v2.9.23：动画驱动从 15ms DispatcherTimer（Background 优先级）改为 CompositionTarget.Rendering
-            // 帧回调——240Hz 高刷下 Render 优先级队列满载时会饿死 Background 定时器（实测 UI 心跳停 140-361ms，
-            // 帧在此时被跳掉=卡顿）；挂渲染帧则与管线同生共死，帧率上限还从 66fps 提到刷新率
-            CompositionTarget.Rendering += delegate
-            {
-                _wdRender++;
-                _wdLastRenderMs = Environment.TickCount;
-                int t = (int)(_animClock.Elapsed.TotalMilliseconds);
-                _wdLastTickMs = t;
-                if (!_dfFrozen) _dfPlayer.Advance(t);   // Advance 内部按各自动画的循环时长取帧
-                if (!_zcFrozen) _zcPlayer.Advance(t);
-            };
-            // v2.9.21 渲染看门狗自愈：UI 线程活着（animClock 在走）而渲染帧回调停跳 → 渲染线程被驱动挂死
+            SetAnimPaused(false);
+            if (Ui.DebugLogEnabled)
+            {   // 启动 25 秒后记一条内存画像（素材解码完成后），泄漏/基线分析用
+                DispatcherTimer diag = new DispatcherTimer { Interval = TimeSpan.FromSeconds(25) };
+                diag.Tick += delegate { diag.Stop(); Dbg(MemLine("startup+25s")); };
+                diag.Start();
+            }
+            // v2.9.21 渲染看门狗自愈：UI 线程活着而渲染帧回调停跳 → 渲染线程被驱动挂死
             // （实战：nvlddmkm FECS 异常把渲染上下文拖死，画面定格、拖动"看不见动"，进程却健康）。
-            // 连续 2 个检测窗（10s）无渲染帧 → 写 crash.log 并自重启（先拉新进程再优雅退出，互斥锁由 Closed 释放）。
+            // 连续 2 个检测窗（10s）无渲染帧 → 写 crash.log 并自重启
             _wdLastRender = -1;
             _exePath = Assembly.GetExecutingAssembly().Location;
             try { FileInfo xf0 = new FileInfo(_exePath); if (xf0.Exists) { _exeMtime = xf0.LastWriteTimeUtc; _exeLen = xf0.Length; } } catch { }
-            // v2.9.33 内存纪律：UIA/toast 镜像长会话会堆积 COM 常驻内存（用户实测 400MB）——
-            // 10 分钟一次 Gen2 回收 + 工作集回收，常驻占用回落到 40MB 量级；-dbg 时记录曲线供泄漏分析
+            // v2.9.33 内存纪律（10 分钟一次）：工作集 >100MB 才做 Gen2 回收 + 工作集回收——原实现无条件回收，
+            // 常驻 40MB 时纯属徒增软缺页；回收放线程池，不卡 UI 帧
             DispatcherTimer trim = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
             trim.Tick += delegate
             {
-                try
+                if (Environment.WorkingSet < 100L * 1024 * 1024) return;
+                ThreadPool.QueueUserWorkItem(delegate
                 {
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    GC.Collect();
+                    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
                     SetProcessWorkingSetSize(new IntPtr(-1), new IntPtr(-1), new IntPtr(-1));
-                    if (Ui.DebugLogEnabled) Dbg("trim ws=" + (Environment.WorkingSet / 1048576) + "MB gc=" + (GC.GetTotalMemory(false) / 1048576) + "MB");
-                }
-                catch { }
+                    if (Ui.DebugLogEnabled) Dbg(MemLine("trim"));
+                });
             };
             trim.Start();
 
@@ -3371,14 +3337,7 @@ namespace AgentHud
                             {
                                 if (_exeChanging && xfi.LastWriteTimeUtc == _exeNewMtime && xfi.Length == _exeNewLen)
                                 {
-                                    try
-                                    {
-                                        string xlog = Path.Combine(Path.GetDirectoryName(_exePath), "crash.log");
-                                        File.AppendAllText(xlog, DateTime.Now + " EXE-UPDATE-WATCHDOG\r\nexe 被替换且已写稳 → 自重启拾取新版本\r\n");
-                                    }
-                                    catch { }
-                                    System.Diagnostics.Process.Start(_exePath);
-                                    Application.Current.Shutdown();
+                                    RestartSelf("EXE-UPDATE-WATCHDOG: exe 被替换且已写稳 → 自重启拾取新版本");
                                     return;
                                 }
                                 _exeChanging = true; _exeNewMtime = xfi.LastWriteTimeUtc; _exeNewLen = xfi.Length;
@@ -3386,21 +3345,14 @@ namespace AgentHud
                             else { _exeChanging = false; _exeMtime = xfi.LastWriteTimeUtc; _exeLen = xfi.Length; }
                         }
                     }
-                    bool visible = Visibility == Visibility.Visible && !_fsHidden && !_userHidden;
-                    if (!visible) { _wdFreeze = 0; _wdLastRender = _wdRender; return; }
+                    // 渲染看门狗：动画订阅在挂才有帧回调可数（暂停态不算冻结）
+                    if (!_animOn) { _wdFreeze = 0; _wdLastRender = _wdRender; return; }
                     if (_wdRender == _wdLastRender) _wdFreeze++; else _wdFreeze = 0;
                     _wdLastRender = _wdRender;
                     if (_wdFreeze >= 2)
                     {
                         _wdFreeze = 0;
-                        try
-                        {
-                            string log = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "crash.log");
-                            File.AppendAllText(log, DateTime.Now + " RENDER-WATCHDOG\r\n渲染帧回调停跳而 UI 线程存活（疑 GPU 驱动挂死渲染线程）→ 自重启\r\n");
-                        }
-                        catch { }
-                        System.Diagnostics.Process.Start(Assembly.GetExecutingAssembly().Location);
-                        Application.Current.Shutdown();   // 走窗口关闭路径 → Closed 释放互斥锁，新实例 3 秒等锁内接班
+                        RestartSelf("RENDER-WATCHDOG: 渲染帧回调停跳而 UI 线程存活（疑 GPU 驱动挂死渲染线程）");
                     }
                 }
                 catch { }
@@ -3408,7 +3360,64 @@ namespace AgentHud
             wd.Start();
             _pollTimer.Start();
             UpdateDock(false);   // 上次关闭时若贴边，启动即恢复半隐藏
-            // RefreshData 已在 Start() 调过（审查发现的双拉取）
+            EnsureOnScreen();    // 上次位置落在已拔掉的显示器上 → 拉回主屏，否则 HUD "消失"
+            UpdateAnimState();   // 启动即让位 / 贴边半隐藏 → 不渲染
+        }
+
+        // 渲染订阅开关。CompositionTarget.Rendering 只要有订阅者，WPF 就按刷新率逐帧渲染整个窗口；
+        // 藏起（全屏让位/托盘隐藏）或贴边半隐藏（只露 12px 边条，角色像素完全不可见）时摘掉 → 空闲 CPU 归零
+        private void SetAnimPaused(bool paused)
+        {
+            if (paused == !_animOn) return;
+            if (paused) { CompositionTarget.Rendering -= OnRendering; _animOn = false; }
+            else { CompositionTarget.Rendering += OnRendering; _animOn = true; _wdLastRender = _wdRender; }
+        }
+
+        private void UpdateAnimState() { SetAnimPaused(_fsHidden || _userHidden || _tucked || _displayOff || _sessionLocked || _cloaked); }
+
+        private static string MemLine(string tag)
+        {
+            System.Diagnostics.Process p = System.Diagnostics.Process.GetCurrentProcess();
+            return tag + " ws=" + (p.WorkingSet64 / 1048576) + "MB private=" + (p.PrivateMemorySize64 / 1048576) + "MB gc=" + (GC.GetTotalMemory(false) / 1048576) + "MB";
+        }
+
+        private void OnRendering(object sender, EventArgs e)
+        {
+            _wdRender++;
+            int t = (int)_animClock.Elapsed.TotalMilliseconds;
+            if (!_dfFrozen) _dfPlayer.Advance(t);   // Advance 内部按各自动画的循环时长取帧
+            if (!_zcFrozen) _zcPlayer.Advance(t);
+        }
+
+        // v2.9.35 自愈重启。原实现在此调 Application.Current.Shutdown()——本程序没有 Application 对象，
+        // 空引用被 catch 吞掉：旧进程不死，新进程每 5 秒被拉起一次又因拿不到互斥锁退出，看门狗形同虚设
+        public void RestartSelf(string reason)
+        {
+            if (_restarting) return;
+            _restarting = true;
+            Program.LogErr("RESTART", reason);
+            try { System.Diagnostics.Process.Start(_exePath ?? Assembly.GetExecutingAssembly().Location); }
+            catch { _restarting = false; return; }
+            // 兜底强杀：渲染通道已死时 Close() 可能卡住，2 秒后硬退（互斥锁变 abandoned，新实例等锁期内接管）
+            ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(2000); try { System.Diagnostics.Process.GetCurrentProcess().Kill(); } catch { } });
+            try { Close(); } catch { }
+            try { Dispatcher.BeginInvokeShutdown(DispatcherPriority.Background); } catch { }
+        }
+
+        // 上次保存的位置与当前任何一块屏幕的工作区都不相交（外接屏已拔）→ 挪到主屏右侧
+        private void EnsureOnScreen()
+        {
+            try
+            {
+                double dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this).PixelsPerDip;
+                var me = new SD.Rectangle((int)(Left * dpi), (int)(Top * dpi), (int)(Width * dpi), (int)(Height * dpi));
+                foreach (WF.Screen s in WF.Screen.AllScreens)
+                    if (s.WorkingArea.IntersectsWith(me)) return;
+                WF.Screen pri = WF.Screen.PrimaryScreen;
+                Left = (pri.WorkingArea.Right - Width * dpi - 24) / dpi;
+                Top = (pri.WorkingArea.Top + 120) / dpi;
+            }
+            catch { }
         }
 
         // ---------- 系统 toast 监听：DSH/ZCode Desktop 的通知 → 角色气泡镜像 ----------
@@ -3418,10 +3427,14 @@ namespace AgentHud
         private void StartToastWatcher()
         {
             if (!SettingsData.Flag(_cfg, "watch_toasts")) return;
-            _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };   // v2.9.29 2x：UIA 枚举降频减内存常驻
-            // v2.9.22：UIA 枚举挪到线程池——CoreWindow 常驻可见时 UIA FindAll 每次 30-200ms，
-            // 在 UI 线程上跑就是 GIF 每 600ms 卡一下的元凶；只有新文本的 RouteToast 回 UI 线程
-            _toastTimer.Tick += delegate { ThreadPool.QueueUserWorkItem(delegate { PollToasts(); }); };
+            _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+            // UIA 枚举放线程池（FindAll 30-200ms，在 UI 线程上跑就是 GIF 周期性卡一下的元凶）；只有新文本回 UI 线程。
+            // 全屏让位期间不轮询（气泡本来就不会弹），上一轮未完不叠加
+            _toastTimer.Tick += delegate
+            {
+                if (_fsHidden || Interlocked.CompareExchange(ref _toastBusy, 1, 0) != 0) return;
+                ThreadPool.QueueUserWorkItem(delegate { try { PollToasts(); } finally { Interlocked.Exchange(ref _toastBusy, 0); } });
+            };
             _toastTimer.Start();
         }
 
@@ -3432,20 +3445,32 @@ namespace AgentHud
             return cls.ToString() == "Windows.UI.Core.CoreWindow";
         }
 
+        // 通知尺寸启发（v2.9.35）：toast 宽约 360 DIP（150% 缩放 ≈ 540px），高 60-600px。设置/计算器/开始菜单等
+        // 大 CoreWindow 一律不动 UIA——原先对每个可见 CoreWindow 都 FindAll(Descendants)，任何 UWP 窗口开着
+        // 就被整棵无障碍树遍历（每 1.2 秒一次），是空闲 CPU 与私有内存的主要来源
+        private static bool ToastSized(IntPtr hwnd)
+        {
+            RECT r;
+            if (!GetWindowRect(hwnd, out r)) return false;
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            return r.Left > -20000 && w >= 240 && w <= 600 && h >= 60 && h <= 600;
+        }
+
         private void PollToasts()
         {
             try
             {
-                Dbg("PollToasts tick");
-                // Win11 的 toast 复用常驻 CoreWindow（不创建新窗口）——轮询其 UIA 文本变化
                 EnumWindows(delegate(IntPtr h, IntPtr lp)
                 {
-                    if (!IsWindowVisible(h) || !IsToastWindow(h)) return true;
+                    if (!IsWindowVisible(h) || !IsToastWindow(h) || !ToastSized(h)) return true;
                     string text = ToastText(h);
                     if (string.IsNullOrEmpty(text) || text.Length < 6) return true;
-                    if (_seenToastTexts.Contains(text)) return true;
-                    _seenToastTexts.Add(text);
-                    if (_seenToastTexts.Count > 256) _seenToastTexts.Clear();
+                    lock (_seenToastTexts)
+                    {
+                        if (_seenToastTexts.Contains(text)) return true;
+                        _seenToastTexts.Add(text);
+                        if (_seenToastTexts.Count > 256) _seenToastTexts.Clear();
+                    }
                     Dispatcher.BeginInvoke((Action)delegate { RouteToast(text); }, DispatcherPriority.Background);
                     return true;
                 }, IntPtr.Zero);
@@ -3453,27 +3478,28 @@ namespace AgentHud
             catch { }
         }
 
-        private static string EnumVisibleWindows(Func<IntPtr, bool> fn)
-        {
-            // 占位：真枚举在 PollToasts 内联实现（避免委托捕获冲突）
-            return null;
-        }
-
+        // 先读窗口自身 UIA Name（1 次跨进程调用）；不足 6 字才走子树，且用 CacheRequest 把子节点 Name
+        // 随 FindAll 一次批量取回，不再每个节点一次跨进程往返
         private string ToastText(IntPtr hwnd)
         {
             try
             {
-                var ae = SA.AutomationElement.FromHandle(hwnd);
+                SA.AutomationElement ae = SA.AutomationElement.FromHandle(hwnd);
                 if (ae == null) return null;
                 string name = ae.Current.Name;
                 if (!string.IsNullOrEmpty(name) && name.Length >= 6) return name;
-                // Name 不足时走子树收集文本
-                var sb = new StringBuilder();
-                var kids = ae.FindAll(SA.TreeScope.Descendants, SA.Condition.TrueCondition);
-                foreach (SA.AutomationElement k in kids)
+                StringBuilder sb = new StringBuilder();
+                SA.CacheRequest cr = new SA.CacheRequest();
+                cr.Add(SA.AutomationElement.NameProperty);
+                cr.TreeScope = SA.TreeScope.Element;
+                using (cr.Activate())
                 {
-                    string t = k.Current.Name;
-                    if (!string.IsNullOrEmpty(t)) sb.Append(t).Append('。');
+                    var kids = ae.FindAll(SA.TreeScope.Descendants, SA.Condition.TrueCondition);
+                    foreach (SA.AutomationElement k in kids)
+                    {
+                        string t = k.Cached.Name;
+                        if (!string.IsNullOrEmpty(t)) sb.Append(t).Append('。');
+                    }
                 }
                 return sb.Length > 0 ? sb.ToString() : null;
             }
@@ -3482,26 +3508,25 @@ namespace AgentHud
 
         private void RouteToast(string text)
         {
-            // 来源判定：应用显示名通常在 toast 文本头部
-            string app = null;
-            if (text.IndexOf("DSH", StringComparison.OrdinalIgnoreCase) >= 0) app = "dsh";
-            else if (text.IndexOf("ZCode", StringComparison.OrdinalIgnoreCase) >= 0) app = "zcode";
-            if (app == null) return;   // 非 DSH/ZCode 的系统通知不接管
-            // 文案结构（Win11 toast 的 UIA Name）：「应用名, 标题。正文」或「标题。正文」
-            string rest = text;
-            int comma = text.IndexOf('，');
-            if (comma < 0) comma = text.IndexOf(',');
-            if (comma >= 0 && comma < 30) rest = text.Substring(comma + 1).TrimStart(' ', ',');
-            string title = rest, body = "";
-            int dot = rest.IndexOf('。');
-            if (dot > 0 && dot < 40) { title = rest.Substring(0, dot).Trim(); body = rest.Substring(dot + 1).Trim(); }
-            string id = "toast" + DateTime.Now.Ticks.ToString("x") + app;
-            ShowEventBubble(id, app, "notify", title, body, null, 8);
-        }
-
-        private void EnumVisibleWindowsHelper(Func<IntPtr, bool> fn)
-        {
-            EnumVisibleWindows(fn);
+            try
+            {
+                if (_fsHidden) return;   // 全屏让位期间不弹镜像气泡
+                // 来源判定：应用显示名通常在 toast 文本头部
+                string app = null;
+                if (text.IndexOf("DSH", StringComparison.OrdinalIgnoreCase) >= 0) app = "dsh";
+                else if (text.IndexOf("ZCode", StringComparison.OrdinalIgnoreCase) >= 0) app = "zcode";
+                if (app == null) return;   // 非 DSH/ZCode 的系统通知不接管
+                // 文案结构（Win11 toast 的 UIA Name）：「应用名, 标题。正文」或「标题。正文」
+                string rest = text;
+                int comma = text.IndexOf('，');
+                if (comma < 0) comma = text.IndexOf(',');
+                if (comma >= 0 && comma < 30) rest = text.Substring(comma + 1).TrimStart(' ', ',');
+                string title = rest, body = "";
+                int dot = rest.IndexOf('。');
+                if (dot > 0 && dot < 40) { title = rest.Substring(0, dot).Trim(); body = rest.Substring(dot + 1).Trim(); }
+                ShowEventBubble("toast" + DateTime.Now.Ticks.ToString("x") + app, app, "notify", title, body, null, 8);
+            }
+            catch (Exception ex) { Program.LogErr("TOAST", ex.Message); }
         }
 
         // ---------- 事件通道：drop 目录监听 → 角色气泡 ----------
@@ -3572,6 +3597,7 @@ namespace AgentHud
             public string Id, App, Kind, Title, Body;
             public string[] Buttons;
             public int TimeoutSec;
+            public DateTime ReceivedAt;
         }
 
         // 后台线程调用：读+解析重试，解析成功才删文件。返回 null = 放弃（文件保留，等下一个事件再试）。
@@ -3640,14 +3666,34 @@ namespace AgentHud
             try
             {
                 if (evt == null) return;
+                if (_fsHidden)
+                {
+                    // v2.9.35 全屏让位期间不弹任何气泡（置顶 Popup 压在全屏应用上会打断独立翻转/RTX HDR）：
+                    // notify 丢弃；confirm 暂存，退出全屏后未超时的再弹
+                    if (evt.Kind == "confirm") { evt.ReceivedAt = DateTime.Now; _fsQueue.Add(evt); }
+                    return;
+                }
                 ShowEventBubble(evt.Id, evt.App, evt.Kind, evt.Title, evt.Body, evt.Buttons, evt.TimeoutSec);
-                Dbg("HandleEventFile shown ok id=" + evt.Id);
             }
-            catch (Exception ex) { Dbg("HandleEventFile ERR: " + ex); }
+            catch (Exception ex) { Program.LogErr("EVENT", ex.Message); }
+        }
+
+        // 退出全屏：把暂存的确认请求按剩余时限补弹
+        private void FlushFsQueue()
+        {
+            if (_fsQueue.Count == 0) return;
+            List<DropReq> q = new List<DropReq>(_fsQueue);
+            _fsQueue.Clear();
+            foreach (DropReq e in q)
+            {
+                int remain = e.TimeoutSec - (int)(DateTime.Now - e.ReceivedAt).TotalSeconds;
+                if (remain > 5) ShowEventBubble(e.Id, e.App, e.Kind, e.Title, e.Body, e.Buttons, remain);   // 气泡倒计时用剩余时限
+            }
         }
 
         private void ShowEventBubble(string id, string app, string kind, string title, string body, string[] buttons, int timeoutSec)
         {
+            if (kind != "confirm" && _fsHidden) return;   // 全屏让位期间通知类气泡静默
             // 清理已关闭的气泡
             for (int i = _bubbles.Count - 1; i >= 0; i--) if (!_bubbles[i].Visible) _bubbles.RemoveAt(i);
             // 上限 3 个：多余的先关最老的
@@ -3665,7 +3711,7 @@ namespace AgentHud
             bubbleBrush.Freeze();
             bool darkText = lightSkin;
             NotifyBubble nb = new NotifyBubble(id, app, kind, title, body, buttons, timeoutSec, bubbleBrush, darkText);
-            nb.Restyle(bubbleBrush, darkText, _currentSkin == "dock");
+            nb.Restyle(bubbleBrush, darkText);   // 补按钮配色
             nb.Closed += delegate { _bubbles.Remove(nb); };
             nb.ButtonClick += delegate(NotifyBubble b, string label)
             {
@@ -3701,63 +3747,38 @@ namespace AgentHud
                 };
                 dropWatch.Start();
             }
-            // 定位：方向自适应（贴左→右弹，贴右→左弹，悬浮→空间大的一侧）+ 手动设置兜底
+            // 定位：方向自适应（贴左→右弹，贴右→左弹，贴上/下→右弹，悬浮→空间大的一侧）+ 手动设置兜底
             string dirSetting;
             try { dirSetting = _cfg["bubble_dir"]; } catch { dirSetting = "auto"; }
-            // 多显示器：以 HUD 所在屏幕的虚拟桌面为钳位范围（物理像素按窗口 DPI 折算 DIP）
-            double dpix = 1.0;
-            try { dpix = System.Windows.Media.VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { }
-            Rect wa;
+            double dpi = 1.0;
+            try { dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { }
+            Rect wa;   // 多显示器：以虚拟桌面为钳位范围（物理像素按窗口 DPI 折算 DIP）
             try
             {
                 var vs = WF.SystemInformation.VirtualScreen;
-                wa = new Rect(vs.Left / dpix, vs.Top / dpix, vs.Width / dpix, vs.Height / dpix);
+                wa = new Rect(vs.Left / dpi, vs.Top / dpi, vs.Width / dpi, vs.Height / dpi);
             }
             catch { wa = SystemParameters.WorkArea; }
-            double wx = Left + Width / 2;
             bool toRight;
             if (dirSetting == "right") toRight = true;
             else if (dirSetting == "left") toRight = false;
-            else if (_dock == "left") toRight = true;
             else if (_dock == "right") toRight = false;
-            else if (_dock == "top" || _dock == "bottom") toRight = true;   // v2.9.15：横向 HUD 气泡统一向右弹
-            else toRight = wx < wa.Left + wa.Width / 2;
-            double bubbleW = 288;
-            double px = toRight ? Left + Width + 10 : Left - bubbleW - 10;
-            if (px < wa.Left + 4) px = wa.Left + 4;
-            if (px + bubbleW > wa.Right - 4) px = wa.Right - 4 - bubbleW;
-            // 锚定角色头顶（漫画式：气泡从头顶冒出，尾巴指向头部）
-            double headX = Left + Width / 2, headY = Top + 30;
+            else if (_dock.Length > 0) toRight = true;   // v2.9.15：横向 HUD 气泡统一向右弹
+            else toRight = Left + Width / 2 < wa.Left + wa.Width / 2;
+            bool leftSide = !toRight;
+            // 气泡顶边 = 角色行上方的分割线，尾巴垂直锚定角色行中心
+            double headY = Top + 90, top = headY - 50;
             try
             {
-                var row = app == "dsh" ? _dsRow : _zcRow;
-                double dpix2 = 1.0;
-                try { dpix2 = System.Windows.Media.VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { }
-                var pt = row.PointToScreen(new Point(row.ActualWidth / 2, 6));
-                headX = pt.X / dpix2; headY = pt.Y / dpix2;
+                Grid row = app == "dsh" ? _dsRow : _zcRow;
+                Border sep = app == "dsh" ? _sepTop : _sepMid;
+                top = sep.PointToScreen(new Point(0, 0)).Y / dpi;
+                headY = row.PointToScreen(new Point(row.ActualWidth / 2, row.ActualHeight / 2)).Y / dpi;
             }
             catch { }
-            // 气泡紧贴 HUD 侧边、垂直对齐角色头部，尾巴从角色头侧指向角色
-            bool leftSide = !toRight;   // toRight=True → 气泡在 HUD 右侧；False → 左侧
-            // 气泡顶边 = 角色行上方的分割线；长度由文本自然决定
-            double dpixB = 1.0;
-            try { dpixB = System.Windows.Media.VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { }
-            double headY2 = Top + 90, top;
-            try
-            {
-                var row = app == "dsh" ? _dsRow : _zcRow;
-                var sep = app == "dsh" ? _sepTop : _sepMid;
-                var pt2 = sep.PointToScreen(new Point(0, 0));
-                top = pt2.Y / dpixB;
-                var pt = row.PointToScreen(new Point(row.ActualWidth / 2, row.ActualHeight / 2));
-                headY2 = pt.Y / dpixB;
-            }
-            catch { top = headY2 - 50; }
             if (top < wa.Top + 4) top = wa.Top + 4;
-            string tailSide = leftSide ? "right" : "left";
-            double edgeX = leftSide ? Left - 4 : Left + Width + 4;
-            Dbg("bubble: id=" + id + " leftSide=" + leftSide + " edgeX=" + (int)edgeX + " top=" + (int)top);
-            nb.OpenAt(edgeX, headY2, tailSide, top);
+            Dbg("bubble: id=" + id + " leftSide=" + leftSide + " top=" + (int)top);
+            nb.OpenAt(leftSide ? Left - 4 : Left + Width + 4, headY, leftSide ? "right" : "left", top);
             // v2.9.8：人声提示音——按角色分流（dsh→大肥鱼 / 其他→狐狸娘），异步不阻塞 -confirm 回传
             try { if (SettingsData.Flag(_cfg, "voice_on")) EventChannel.VoiceCue.Play(app); } catch { }
         }
@@ -3799,6 +3820,7 @@ namespace AgentHud
         {
             if (Visibility == Visibility.Visible) { CloseDrawersAndUnpin(); DismissAllBubbles(); _userHidden = true; Visibility = Visibility.Hidden; }
             else { _userHidden = false; Visibility = Visibility.Visible; UpdateDock(false); }
+            UpdateAnimState();
         }
 
         public void OpenIni()
@@ -3814,8 +3836,14 @@ namespace AgentHud
         public void OpenSettings()
         {
             if (_settings != null && _settings.IsLoaded) { _settings.Activate(); return; }
-            _settings = new SettingsWindow(this);
-            _settings.Show();
+            try { _settings = new SettingsWindow(this); _settings.Show(); }
+            catch (Exception ex)
+            {
+                // 设置页构造失败（v2.9.18 的 XamlParseException 就是这样闪退的）——留在 HUD 里报错
+                _settings = null;
+                Program.LogErr("SETTINGS", ex.ToString());
+                try { MessageBox.Show(this, "设置页打开失败：" + ex.Message + "\n详情见 crash.log", "Agent HUD", MessageBoxButton.OK, MessageBoxImage.Warning); } catch { }
+            }
         }
 
         // 应用面板皮肤（设置保存时即时切换）
@@ -3846,14 +3874,11 @@ namespace AgentHud
             if (_sepTop != null) _sepTop.Background = _sepBrush;
             if (_sepMid != null) _sepMid.Background = _sepBrush;
             ApplySkinColors(light);
-            bool isDockSkin = skin == "dock";
-            Brush veil = _panel.Background;
-            var cc = ((SolidColorBrush)veil).Color;
-            Brush bb = new SolidColorBrush(Color.FromArgb(
-                (byte)Math.Min(255, cc.A + 0x40), cc.R, cc.G, cc.B));
+            // 已弹出的气泡跟着换肤（气泡底 = 面板色加浓一档）
+            Color cc = ((SolidColorBrush)_panel.Background).Color;
+            Brush bb = new SolidColorBrush(Color.FromArgb((byte)Math.Min(255, cc.A + 0x40), cc.R, cc.G, cc.B));
             bb.Freeze();
-            bool darkText = light;
-            foreach (NotifyBubble b in _bubbles.ToList()) b.Restyle(bb, darkText, isDockSkin);
+            foreach (NotifyBubble b in _bubbles.ToList()) b.Restyle(bb, light);
         }
 
         // 把手/文本反色：皮肤应用与启动时都要调（启动时 ApplySkin 先于文本创建，需补调）
@@ -4003,6 +4028,24 @@ namespace AgentHud
         }
 
         // ---------- 前台全屏让位 ----------
+        // 启动即让位：返回 true = 前台已是铺满屏幕的应用，句柄建好但保持隐藏（从不 Show，游戏画面上零闪现）
+        public bool HideIfFullscreenAtStartup()
+        {
+            try
+            {
+                if (_cfg["fullscreen_action"] == "none") return false;
+                IntPtr me = new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle();
+                var b = WF.Screen.FromHandle(me).Bounds;
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || !WindowCoversMonitor(fg, b, me)) return false;
+                _fsHidden = true; _fsUsedHide = true; _fsLastDetect = true; _fsStreak = 0;
+                Topmost = false;
+                Visibility = Visibility.Hidden;
+                return true;
+            }
+            catch { return false; }
+        }
+
         private void CheckForegroundFullscreen()
         {
             string action;
@@ -4010,33 +4053,29 @@ namespace AgentHud
             if (action == "none") { RestoreFromFullscreen(); return; }
 
             bool fs = false;
+            DateTime now = DateTime.Now;
             try
             {
                 IntPtr me = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                var scr = WF.Screen.FromHandle(me);
-                var b = scr.Bounds;                        // HUD 所在显示器（物理 px）
-                double area = (double)b.Width * b.Height;
+                var b = WF.Screen.FromHandle(me).Bounds;   // HUD 所在显示器（物理 px）
+                // HUD 自己被切到别的虚拟桌面（DWM cloaked）→ 画面无人看，停渲染且看门狗静默
+                int selfCloak;
+                bool cloaked = DwmGetWindowAttribute(me, 14, out selfCloak, 4) == 0 && selfCloak != 0;
+                if (cloaked != _cloaked) { _cloaked = cloaked; UpdateAnimState(); }
                 IntPtr fg = GetForegroundWindow();
-                bool fgCover = WindowCoversMonitor(fg, b, area, me);
-                if (fgCover) _fgRecent[fg] = DateTime.Now;   // 覆盖显示器的窗口记入「近期前台」
+                if (fg != IntPtr.Zero && WindowCoversMonitor(fg, b, me)) _fgRecent[fg] = now;   // 覆盖显示器的窗口记入「近期前台」
                 // v2.9.34：窗口化全屏鲁棒判定——无边框游戏丢焦点（弹通知/切小窗）后仍铺满屏幕，
                 // 10 秒内当过前台的覆盖窗口视同全屏在位；聚焦抖动不再翻转让位状态
-                foreach (IntPtr h in _fgRecent.Keys)
-                {
-                    if (h == me) continue;
-                    if (WindowCoversMonitor(h, b, area, me)) { fs = true; break; }
-                }
+                foreach (var kv in _fgRecent)
+                    if (kv.Key != me && (now - kv.Value).TotalSeconds <= 10 && WindowCoversMonitor(kv.Key, b, me)) { fs = true; break; }
             }
             catch { }
+            // 过期清理（复用列表，稳态零分配）
+            _fgExpired.Clear();
+            foreach (var kv in _fgRecent) if ((now - kv.Value).TotalSeconds > 12) _fgExpired.Add(kv.Key);
+            foreach (IntPtr k in _fgExpired) _fgRecent.Remove(k);
 
-            // 清理 12 秒未更新的近期前台记录
-            var expiredKeys = new List<IntPtr>();
-            foreach (var kv in _fgRecent)
-                if ((DateTime.Now - kv.Value).TotalSeconds > 12) expiredKeys.Add(kv.Key);
-            foreach (IntPtr k in expiredKeys) _fgRecent.Remove(k);
-
-            // v2.9.22 防抖：判定闪烁（无边框游戏/覆盖层/前台瞬切）会让 HUD 整体隐现；
-            // 需连续 2 拍（2 秒）一致才应用切换
+            // v2.9.22 防抖：判定闪烁（无边框游戏/覆盖层/前台瞬切）会让 HUD 整体隐现；连续 2 拍（600ms）一致才切换
             if (fs != _fsHidden)
             {
                 _fsStreak = fs == _fsLastDetect ? _fsStreak + 1 : 1;
@@ -4051,44 +4090,48 @@ namespace AgentHud
                 _fsUsedHide = action != "tuck";
                 CloseDrawersAndUnpin();
                 DismissAllBubbles();
-                // v2.9.33：撤掉置顶——置顶分层窗口压在游戏呈现路径上会打断独立翻转，
-                // RTX HDR/Auto HDR 随之失效；隐藏+非置顶=HUD 完全让路
+                // v2.9.33：撤掉置顶——置顶分层窗口压在游戏呈现路径上会打断独立翻转，RTX HDR/Auto HDR 随之失效
                 Topmost = false;
                 if (_fsUsedHide) Visibility = Visibility.Hidden;
                 else SetDockState(_dock.Length > 0 ? _dock : "right", true, true);
+                UpdateAnimState();
             }
-            else if (!fs && _fsHidden)
-            {
-                _fsHidden = false;
-                Topmost = true;                      // v2.9.33：恢复置顶
-                if (_userHidden) return;             // 用户主动藏的，不替他打开
-                if (_fsUsedHide) Visibility = Visibility.Visible;
-                else SetDockState(_dock.Length > 0 ? _dock : "right", false, true);
-            }
+            else if (!fs && _fsHidden) LeaveFullscreen();
         }
 
-        // 窗口是否覆盖 HUD 所在显示器 ≥95%（无边框全屏/独占全屏/全屏视频统一判定）
-        private bool WindowCoversMonitor(IntPtr h, System.Drawing.Rectangle b, double area, IntPtr myHwnd)
+        // 退出全屏：恢复置顶与显示（用户托盘主动藏的不替他打开），补弹暂存的确认请求
+        private void LeaveFullscreen()
         {
-            if (h == IntPtr.Zero || h == myHwnd) return false;
-            if (!IsWindowVisible(h)) return false;
-            if ((GetWindowLongEx(h, -20) & 0x80) != 0) return false;   // WS_EX_TOOLWINDOW
+            _fsHidden = false;
+            Topmost = true;
+            if (_userHidden) { UpdateAnimState(); return; }
+            if (_fsUsedHide) Visibility = Visibility.Visible;
+            else SetDockState(_dock.Length > 0 ? _dock : "right", false, true);
+            UpdateAnimState();
+            FlushFsQueue();
+        }
+
+        // 窗口是否铺满 HUD 所在显示器（无边框全屏/独占全屏/全屏视频统一判定）
+        private bool WindowCoversMonitor(IntPtr h, System.Drawing.Rectangle b, IntPtr myHwnd)
+        {
+            if (h == IntPtr.Zero || h == myHwnd || !IsWindowVisible(h)) return false;
+            if ((GetWindowLongEx(h, -20) & 0x80) != 0) return false;   // WS_EX_TOOLWINDOW（覆盖层/悬浮工具）
             int cloak = 0;
-            try { if (DwmGetCloakedAttr(h, 14, out cloak, 4) == 0 && cloak != 0) return false; } catch { }
+            if (DwmGetWindowAttribute(h, 14, out cloak, 4) == 0 && cloak != 0) return false;   // DWMWA_CLOAKED：挂起的 UWP/别的虚拟桌面的窗口
+            StringBuilder cls = new StringBuilder(32);
+            GetClassName(h, cls, 32);
+            string c = cls.ToString();
+            // 桌面/任务栏：点一下壁纸 Progman 就成前台且铺满屏幕，不是全屏应用（v2.9.34 的 10 秒规则下会让 HUD 凭空消失 10 秒）
+            if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") return false;
             RECT r;
             if (!GetWindowRect(h, out r)) return false;
             // 严格铺满判定（8px 容差）：最大化窗口盖住工作区但任务栏那条不盖，不算全屏
-            return r.Left <= b.Left + 8 && r.Top <= b.Top + 8 &&
-                   r.Right >= b.Right - 8 && r.Bottom >= b.Bottom - 8;
+            return r.Left <= b.Left + 8 && r.Top <= b.Top + 8 && r.Right >= b.Right - 8 && r.Bottom >= b.Bottom - 8;
         }
 
         private void RestoreFromFullscreen()
         {
-            if (!_fsHidden) return;
-            _fsHidden = false;
-            if (_userHidden) return;             // 用户主动藏的，不替他打开
-            if (_fsUsedHide) Visibility = Visibility.Visible;
-            else SetDockState(_dock.Length > 0 ? _dock : "right", false, true);
+            if (_fsHidden) LeaveFullscreen();
         }
 
         private void TogglePin(string sec)
@@ -4383,10 +4426,17 @@ namespace AgentHud
 
         private void ToggleHdrCore()
         {
-            HdrCtl.ToggleHdr();
-            Thread.Sleep(800);   // 等 Windows 完成模式切换
-            UpdateVisual(true);
+            int s = HdrCtl.ToggleHdr();   // 返回切换后的实测状态
+            if (s == 1 || s == 2) ApplyHdrState(s);
+            // 等 Windows 完成模式切换后再核一次（原 Thread.Sleep(800) 把 UI 线程连 GIF 一起定格 0.8 秒）
+            if (_hdrRecheck != null) _hdrRecheck.Stop();
+            DispatcherTimer t = _hdrRecheck ?? (_hdrRecheck = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) });
+            t.Tick -= OnHdrRecheck; t.Tick += OnHdrRecheck;
+            t.Start();
         }
+
+        private DispatcherTimer _hdrRecheck;
+        private void OnHdrRecheck(object sender, EventArgs e) { _hdrRecheck.Stop(); UpdateVisual(true); }
 
         private void AnimateScale(double to)
         {
@@ -4427,18 +4477,21 @@ namespace AgentHud
             Ui.SetRing(p, li.RemainFrac, c);
         }
 
-        private int _dfMoodNow = -1, _zcMoodNow = -1;
-
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
         [DllImport("kernel32.dll")] private static extern bool SetProcessWorkingSetSize(IntPtr hProc, IntPtr min, IntPtr max);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLongEx(IntPtr hWnd, int nIndex);
-        [DllImport("dwmapi.dll")] private static extern int DwmGetCloakedAttr(IntPtr hwnd, int attr, out int val, int size);
+        // v2.9.35：原 DwmGetCloakedAttr 根本不是 dwmapi 的导出（每拍抛 EntryPointNotFound 被吞），挂起窗口过滤从未生效
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int val, int size);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, uint flags);
+        [DllImport("wtsapi32.dll", SetLastError = true)] private static extern bool WTSRegisterSessionNotification(IntPtr hWnd, uint flags);
 
         private struct RECT { public int Left, Top, Right, Bottom; }
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
+        private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, GW_HWNDPREV = 3;
         public bool MockCycle;          // 调试：合成数据轮播三种状态，不联网
         private int _mockMood = -1;
         private DispatcherTimer _mockTimer;
@@ -4487,10 +4540,9 @@ namespace AgentHud
                 double dsDaze = SettingsData.Num(_cfg, "ds_daze", 1);
                 int mood = !num ? 0 : (bal <= dsDaze ? 2 : (bal < dsWarn ? 1 : 0));
                 _dfPlayer.SetSheet(mood == 0 ? "normal" : (mood == 1 ? "worry" : "daze"));
-                _dfMoodNow = mood;
                 _dfFrozen = false;
             }
-            else { _dfFrozen = true; _dfMoodNow = -1; }
+            else _dfFrozen = true;
             if (_zc != null && _zc.Ok)
             {
                 // 表情驱动源：five=5小时为主 / week=周为主 / worst=取更差（设置页可选）
@@ -4514,7 +4566,6 @@ namespace AgentHud
                     if (allow) m = cand;
                 }
                 _lastZcMood = m;
-                _zcMoodNow = m;
                 _zcPlayer.SetSheet(m == 0 ? "normal" : (m == 1 ? "worry" : "daze"));
                 _zcFrozen = false;
             }
@@ -4540,6 +4591,11 @@ namespace AgentHud
         {
             int s = HdrCtl.GetHdrState();
             if (!force && s == _lastState) return;
+            ApplyHdrState(s);
+        }
+
+        private void ApplyHdrState(int s)
+        {
             _lastState = s;
             if (_hdrArmed) return;   // 确认态视觉优先，不被状态轮询覆盖
             Color fill, glow, txt; double glowO;
@@ -4632,6 +4688,7 @@ namespace AgentHud
             if (hidden) CloseDrawersAndUnpin();   // 缩回时收起抽屉
             Point p = GetDockPos(edge, hidden);
             MoveWidgetTo(p.X, p.Y, animate);
+            UpdateAnimState();   // 半隐藏态角色像素不可见 → 停渲染
         }
 
         // 按当前窗口位置评估吸附：与某边缘的有符号距离 < SnapPx（负值=已越出边缘）即吸附并半隐藏
@@ -4650,23 +4707,49 @@ namespace AgentHud
             catch { var wa = SystemParameters.WorkArea; return new System.Drawing.Rectangle((int)wa.Left, (int)wa.Top, (int)wa.Width, (int)wa.Height); }
         }
 
-        // v2.9.26：WM_DPICHANGED(0x02E0) → 重新贴边定位（PMv2 下 WPF 原生清晰重绘，位置自行校正）
-        private IntPtr WndProcDpiRelocate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        // WM_DPICHANGED(0x02E0) → 重新贴边定位（PMv2 下 WPF 原生清晰重绘，位置自行校正）
+        // WM_DISPLAYCHANGE(0x007E) → HDR/分辨率切换时立即重读状态，不等 3 秒轮询
+        // WM_POWERBROADCAST(0x0218) / WM_WTSSESSION_CHANGE(0x02B1) → 熄屏、锁屏状态
+        private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            const int WM_DPICHANGED = 0x02E0;
-            if (msg == WM_DPICHANGED)
+            switch (msg)
             {
-                Dispatcher.BeginInvoke((Action)delegate
-                {
-                    try
+                case 0x02E0:
+                    Dispatcher.BeginInvoke((Action)delegate
                     {
-                        UpdateHeightNow();
-                        if (_dock.Length > 0 && !_fsHidden) SetDockState(_dock, _tucked, false);
-                    }
-                    catch { }
-                }, DispatcherPriority.Background);
+                        try
+                        {
+                            UpdateHeightNow();
+                            if (_dock.Length > 0 && !_fsHidden) SetDockState(_dock, _tucked, false);
+                        }
+                        catch { }
+                    }, DispatcherPriority.Background);
+                    break;
+                case 0x007E:
+                    Dispatcher.BeginInvoke((Action)delegate { try { UpdateVisual(false); } catch { } }, DispatcherPriority.Background);
+                    break;
+                case 0x0218:
+                    // PBT_POWERSETTINGCHANGE(0x8013)：POWERBROADCAST_SETTING { Guid(16) ; DataLength(4) ; Data(1)@20 }，0=灭 1=亮 2=变暗
+                    if (wParam.ToInt32() == 0x8013) SetDisplayOff(Marshal.ReadByte(lParam, 20) == 0);
+                    else if (wParam.ToInt32() == 0x12) SetDisplayOff(false);   // PBT_APMRESUMEAUTOMATIC：唤醒必定回亮
+                    break;
+                case 0x02B1:
+                    int r = wParam.ToInt32();
+                    if (r == 0x7) _sessionLocked = true;      // WTS_SESSION_LOCK
+                    else if (r == 0x8) _sessionLocked = false; // WTS_SESSION_UNLOCK
+                    else break;
+                    UpdateAnimState();
+                    break;
             }
             return IntPtr.Zero;
+        }
+
+        private bool _displayOff, _sessionLocked, _restarting, _cloaked;
+        private void SetDisplayOff(bool off)
+        {
+            if (off == _displayOff) return;
+            _displayOff = off;
+            UpdateAnimState();
         }
 
         private void UpdateDock(bool animate)
